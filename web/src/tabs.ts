@@ -1,6 +1,8 @@
 import { useSyncExternalStore } from 'react';
 import {
   COL_MAX,
+  RESTORE_OWNER,
+  RESTORE_PAUSED,
   asPane,
   getSplitFocus,
   navigate,
@@ -39,8 +41,15 @@ import {
  * history and hold its stream, for nothing on screen (the same reason the
  * phone's stacked split mounts only its front pane).
  *
- * Kept per browser in localStorage. Losing it is cheap — the URL still says
- * what is on screen; only the background tabs are forgotten.
+ * Kept per WINDOW in sessionStorage, which outlives a reload of that window —
+ * the hub's redeploy reloads every open window at once — and is not shared with
+ * any other. The shell's main window (`RESTORE_OWNER`, router.ts) also keeps a
+ * copy in localStorage for the app's next start, the same rule as the
+ * remembered address. Until 02.12.2026 every window read and wrote ONE
+ * localStorage key: two windows of four columns each, the hub restarted, and
+ * each reloading window put the other window's sessions behind its own (the
+ * groups line up by position in `reconcile`). Losing the tabs is cheap — the
+ * URL still says what is on screen; only the background tabs are forgotten.
  */
 
 export type TabGroup = { tabs: PaneRoute[]; active: number };
@@ -48,7 +57,10 @@ export type TabGroup = { tabs: PaneRoute[]; active: number };
 /** More than this and the oldest background tab of the group is closed. */
 export const TAB_MAX = 10;
 
-const KEY = 'cc-tabs:v1';
+/** v2 since 02.12.2026: the v1 key was written by every window, so the main
+ *  window's first read of it after the change could still be another window's
+ *  tabs. Starting clean once is cheaper than that. */
+const KEY = 'cc-tabs:v2';
 
 /** Identity of a tab. A session is itself; a session with no id yet is one
  *  slot (`pending`); the plain composer is one slot, a composer the strip's «+»
@@ -181,20 +193,131 @@ function emit() {
   for (const fn of subs) fn();
 }
 
-function save() {
+/** Whether this window is the shell's main one, whose tabs the app's next
+ *  start puts back (router.ts, `RESTORE_OWNER`). A second app window, a plain
+ *  browser tab: no — they keep their tabs to themselves. */
+function ownsRestore(): boolean {
   try {
-    localStorage.setItem(
-      KEY,
-      JSON.stringify(groups.map((g) => ({ tabs: g.tabs.map(paneAddress), active: g.active }))),
-    );
+    return sessionStorage.getItem(RESTORE_OWNER) === '1' && sessionStorage.getItem(RESTORE_PAUSED) !== '1';
+  } catch {
+    return false;
+  }
+}
+
+/** The saved tabs for this window: its own first; the shared copy only for the
+ *  window that owns the restore, and only when it has none of its own (the
+ *  app's fresh start, or the first load after this change). Pure — the store
+ *  reads are passed in. */
+export function pickSavedTabs(own: string | null, shared: string | null, ownsRestore: boolean): string | null {
+  return own ?? (ownsRestore ? shared : null);
+}
+
+/**
+ * Every saved copy carries the profile's sign-out generation (`GEN_KEY`, in
+ * localStorage, so all windows see it). A sign-out in ANY window bumps it, and
+ * a copy from before is not read — another window kept its own copy, and the
+ * next person signing in there must not get the previous one's sessions back.
+ */
+const GEN_KEY = 'cc-tabs-gen';
+/** The generation this page's tabs belong to: read at load, renewed by this
+ *  page's own sign-out. Another window's sign-out moves `GEN_KEY` past it, and
+ *  then this page writes nothing — its groups are the previous person's. */
+let pageGen = '';
+
+function currentGen(): string {
+  try {
+    return localStorage.getItem(GEN_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+/** A saved copy as written by `save`: its groups if it belongs to `gen`. Pure. */
+export function savedGroupsFor(raw: string | null, gen: string): unknown {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as { gen?: unknown; groups?: unknown };
+    if (!v || typeof v !== 'object' || Array.isArray(v) || v.gen !== gen) return null;
+    return v.groups ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function paused(): boolean {
+  try {
+    return sessionStorage.getItem(RESTORE_PAUSED) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function save() {
+  // Signed out (`RESTORE_PAUSED`): nothing written back until a sign-in.
+  if (paused()) return;
+  if (currentGen() !== pageGen) return;
+  const raw = JSON.stringify({
+    gen: pageGen,
+    groups: groups.map((g) => ({ tabs: g.tabs.map(paneAddress), active: g.active })),
+  });
+  try {
+    sessionStorage.setItem(KEY, raw);
   } catch {
     // storage unavailable — the tabs still hold for this page
+  }
+  if (!ownsRestore()) return;
+  try {
+    localStorage.setItem(KEY, raw);
+  } catch {
+    // no store: the next start opens without background tabs
+  }
+}
+
+/** Signed out: the next person on this profile must not get these tabs back,
+ *  neither from this window nor at the shell's next start. */
+export function forgetTabs() {
+  // Free the space first: a full store would refuse the generation below, and
+  // that write is what tells the other windows.
+  try {
+    sessionStorage.removeItem(KEY);
+  } catch {
+    /* no storage */
+  }
+  try {
+    localStorage.removeItem(KEY);
+  } catch {
+    /* no storage */
+  }
+  try {
+    localStorage.removeItem('cc-tabs:v1');
+  } catch {
+    /* no storage */
+  }
+  try {
+    const next = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    localStorage.setItem(GEN_KEY, next);
+    pageGen = next;
+  } catch {
+    /* no storage: nothing is shared between windows to invalidate either */
+  }
+  // And what this page holds: a sign-in on it must not save them back.
+  if (DOM) set(singles(visiblePanes(currentRoute())), false);
+}
+
+function readArea(area: 'session' | 'local'): string | null {
+  try {
+    return (area === 'session' ? sessionStorage : localStorage).getItem(KEY);
+  } catch {
+    return null;
   }
 }
 
 function load(): TabGroup[] {
   try {
-    const raw = JSON.parse(localStorage.getItem(KEY) ?? 'null') as unknown;
+    const gen = currentGen();
+    pageGen = gen;
+    const own = savedGroupsFor(readArea('session'), gen) === null ? null : readArea('session');
+    const raw = savedGroupsFor(pickSavedTabs(own, readArea('local'), ownsRestore()), gen);
     if (!Array.isArray(raw)) return [];
     const out: TabGroup[] = [];
     for (const g of raw as { tabs?: unknown; active?: unknown }[]) {
@@ -358,18 +481,26 @@ export function closeTab(g: number, index: number) {
  * opens here.
  */
 export function openTabBeside(g: number, tab: PaneRoute) {
-  const next = cloneGroups();
+  const r = withTabBeside(cloneGroups(), g, tab);
+  if (r) commit(r.next, r.target, { push: r.next.length === 1 });
+}
+
+/** `openTabBeside` without the store: the groups after «+», and the group the
+ *  new tab landed in. Mutates `next`. */
+export function withTabBeside(next: TabGroup[], g: number, tab: PaneRoute): { next: TabGroup[]; target: number } | null {
   const k = tabKey(tab);
   let target = g;
   // The group we were asked to add to may vanish here, if its only tab was
   // that composer: then the new tab starts a group in its place.
   let targetGone = false;
   for (let i = next.length - 1; i >= 0; i--) {
-    // A session still starting (`pending`) goes too, as it did when it shared
-    // the composer's slot: only the visible placeholder gets its real id, so
-    // one left behind as a background tab would lead nowhere. The session
-    // keeps starting and shows up in the list.
-    const at = next[i]!.tabs.findIndex((t) => tabKey(t) === k || tabKey(t) === 'pending');
+    // A session still starting (`pending`) in the BACKGROUND goes too: nothing
+    // may name it if its id never comes (`namePendingTabs` names it when it
+    // does). One ON SCREEN stays — it is a pane the shell gives its real id in
+    // place, and taking it out lost the new session from the split
+    // (02.12.2026: «новая сессия не показывается табом»).
+    const G = next[i]!;
+    const at = G.tabs.findIndex((t, j) => tabKey(t) === k || (tabKey(t) === 'pending' && j !== G.active));
     if (at < 0) continue;
     const r = takeOut(next, i, at);
     if (!r?.dropped) continue;
@@ -380,12 +511,53 @@ export function openTabBeside(g: number, tab: PaneRoute) {
     next.splice(target, 0, { tabs: [tab], active: 0 });
   } else {
     const G = next[target];
-    if (!G) return;
+    if (!G) return null;
     G.tabs.splice(G.active + 1, 0, tab);
     G.active += 1;
     next[target] = capGroup(G);
   }
-  commit(next, target, { push: next.length === 1 });
+  return { next, target };
+}
+
+/**
+ * A session started on `machineId` got its id: a placeholder of it left in the
+ * BACKGROUND (another tab was picked while it started) becomes that session.
+ * The one on screen is named by the route (App), and `reconcile` follows.
+ * Returns `groups` itself when there is nothing to name. Pure.
+ */
+export function namePending(gs: TabGroup[], machineId: string, sessionId: string): TabGroup[] {
+  const real: PaneRoute = { kind: 'session', machineId, sessionId };
+  const k = tabKey(real);
+  const isOurs = (t: PaneRoute, j: number, G: TabGroup) =>
+    j !== G.active && t.kind === 'session' && !t.sessionId && t.machineId === machineId;
+  if (!gs.some((G) => G.tabs.some((t, j) => isOurs(t, j, G)))) return gs;
+  const already = gs.some((G) => G.tabs.some((t) => tabKey(t) === k));
+  let named = already;
+  return gs.map((G) => {
+    const tabs: PaneRoute[] = [];
+    let active = G.active;
+    G.tabs.forEach((t, j) => {
+      if (!isOurs(t, j, G)) {
+        tabs.push(t);
+        return;
+      }
+      // The first one becomes the session; any other (or all, when the
+      // session already has a tab) is dropped — one tab per thing.
+      if (!named) {
+        named = true;
+        tabs.push(real);
+        return;
+      }
+      if (j < G.active) active -= 1;
+    });
+    return { tabs, active };
+  });
+}
+
+export function namePendingTabs(machineId: string, sessionId: string) {
+  if (!tabsOn()) return;
+  const next = namePending(groups, machineId, sessionId);
+  if (next !== groups) set(next);
 }
 
 /** Take a tab out of its group; returns it, and the groups with the empty

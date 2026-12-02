@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { TAB_MAX, reconcile, tabKey, type TabGroup } from '../src/tabs.js';
+import { TAB_MAX, namePending, pickSavedTabs, reconcile, savedGroupsFor, tabKey, withTabBeside, type TabGroup } from '../src/tabs.js';
 import type { PaneRoute } from '../src/router.js';
 
 /**
@@ -142,4 +142,82 @@ test('a session started from one of several composers leaves the others', () => 
   g = reconcile(g, [{ kind: 'session', machineId: 'm', sessionId: '' }]);
   // The plain composer in the background survives the placeholder.
   assert.deepEqual(keys(g), [{ tabs: ['start', 'pending'], active: 1 }]);
+});
+
+// ---- 02.12.2026: two windows, a hub restart; a session still starting ----
+
+test('a window keeps its own tabs; only the main one falls back to the shared copy', () => {
+  // The other window wrote the shared key last. This one reloads with tabs of
+  // its own: they win, whoever it is.
+  assert.equal(pickSavedTabs('mine', 'theirs', true), 'mine');
+  assert.equal(pickSavedTabs('mine', 'theirs', false), 'mine');
+  // Nothing of its own (a fresh start): the main window takes the shared copy,
+  // a second window or a browser tab starts clean rather than with someone
+  // else's sessions.
+  assert.equal(pickSavedTabs(null, 'theirs', true), 'theirs');
+  assert.equal(pickSavedTabs(null, 'theirs', false), null);
+});
+
+test('the bug: another window\'s groups line up by position and pile in', () => {
+  // Why the shared key could not stay: reconciling window A's four panes
+  // against window B's four groups puts B's sessions behind A's.
+  const b: TabGroup[] = ['b1', 'b2', 'b3', 'b4'].map((id) => ({ tabs: [S(id)], active: 0 }));
+  const a = reconcile(b, [S('a1'), S('a2'), S('a3'), S('a4')]);
+  assert.deepEqual(keys(a)[0], { tabs: ['s:m::b1', 's:m::a1'], active: 1 });
+});
+
+const PENDING: PaneRoute = { kind: 'session', machineId: 'm', sessionId: '' };
+
+test('«+» keeps a session still starting that is on screen in another column', () => {
+  const gs: TabGroup[] = [
+    { tabs: [S('a'), PENDING], active: 1 },
+    { tabs: [S('b')], active: 0 },
+  ];
+  const r = withTabBeside(gs, 1, { kind: 'new', n: 'x' })!;
+  assert.deepEqual(keys(r.next), [
+    { tabs: ['s:m::a', 'pending'], active: 1 },
+    { tabs: ['s:m::b', 'start:x'], active: 1 },
+  ]);
+  assert.equal(r.target, 1);
+});
+
+test('«+» in the column showing a session still starting keeps it too', () => {
+  const r = withTabBeside([{ tabs: [PENDING], active: 0 }], 0, { kind: 'new', n: 'x' })!;
+  assert.deepEqual(keys(r.next), [{ tabs: ['pending', 'start:x'], active: 1 }]);
+});
+
+test('«+» still drops a starting placeholder left in the background', () => {
+  const r = withTabBeside([{ tabs: [PENDING, S('a')], active: 1 }], 0, { kind: 'new', n: 'x' })!;
+  assert.deepEqual(keys(r.next), [{ tabs: ['s:m::a', 'start:x'], active: 1 }]);
+});
+
+test('a starting placeholder left in the background gets its id', () => {
+  const gs: TabGroup[] = [{ tabs: [S('a'), PENDING, S('b')], active: 2 }];
+  assert.deepEqual(keys(namePending(gs, 'm', 'fresh')), [{ tabs: ['s:m::a', 's:m::fresh', 's:m::b'], active: 2 }]);
+  // Another machine's placeholder is not this session.
+  assert.equal(namePending(gs, 'other', 'fresh'), gs);
+  // On screen it is the route's to name, not this.
+  const shown: TabGroup[] = [{ tabs: [S('a'), PENDING], active: 1 }];
+  assert.equal(namePending(shown, 'm', 'fresh'), shown);
+  // Already a tab somewhere: the placeholder just goes.
+  const twice: TabGroup[] = [
+    { tabs: [PENDING, S('a')], active: 1 },
+    { tabs: [S('fresh')], active: 0 },
+  ];
+  assert.deepEqual(keys(namePending(twice, 'm', 'fresh')), [
+    { tabs: ['s:m::a'], active: 0 },
+    { tabs: ['s:m::fresh'], active: 0 },
+  ]);
+});
+
+test('a copy from before a sign-out in any window is not read back', () => {
+  const groups = [{ tabs: ['/w/s/m/a'], active: 0 }];
+  const copy = JSON.stringify({ gen: 'g1', groups });
+  assert.deepEqual(savedGroupsFor(copy, 'g1'), groups);
+  // Another window signed out: the generation moved on.
+  assert.equal(savedGroupsFor(copy, 'g2'), null);
+  // A v1-shaped copy (a bare array) or garbage: nothing.
+  assert.equal(savedGroupsFor(JSON.stringify(groups), ''), null);
+  assert.equal(savedGroupsFor('{', ''), null);
+  assert.equal(savedGroupsFor(null, ''), null);
 });

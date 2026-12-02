@@ -2,6 +2,7 @@ import { ApiError, apiJson } from './api.js';
 import { signInLabelRu } from './labelText.js';
 import { forgetTelegramSignIn } from './telegramLogin.js';
 import { LAST_ROUTE_KEY, RESTORE_PAUSED } from './router.js';
+import { forgetTabs } from './tabs.js';
 import { storageRemove } from './storage.js';
 import type { InviteTarget } from './inviteTarget.js';
 import { AgentReleaseStatus, UsageReport } from '@cc-remote/shared';
@@ -65,6 +66,7 @@ export const teamApi = {
       // Before the reload every caller does next: the shell's next start must
       // not reopen this person's last screen (`RESTORE_FLAG`, router.ts).
       storageRemove(LAST_ROUTE_KEY);
+      forgetTabs();
       try {
         sessionStorage.setItem(RESTORE_PAUSED, '1');
       } catch {

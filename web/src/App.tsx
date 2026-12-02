@@ -33,7 +33,8 @@ const AppsTab = lazy(() => import('./components/AppsTab.js').then((m) => ({ defa
 const Onboarding = lazy(() => import('./components/Onboarding.js').then((m) => ({ default: m.Onboarding })));
 import { GroupDropZone, TabStrip } from './components/TabStrip.js';
 import { makeNewTabRoute, makeTabInfo } from './components/tabInfo.js';
-import { useTabGroups } from './tabs.js';
+import { forgetTabs, namePendingTabs, useTabGroups } from './tabs.js';
+import { PENDING_TTL_MS, STARTED_TTL_MS, startedSummary, type StartedSession } from './startedSessions.js';
 const SessionColumns = lazy(() => import('./components/SessionColumns.js').then((m) => ({ default: m.SessionColumns })));
 const SettingsTabs = lazy(() => import('./TeamViews.js').then((m) => ({ default: m.SettingsTabs })));
 const TeamUsage = lazy(() => import('./TeamViews.js').then((m) => ({ default: m.TeamUsage })));
@@ -221,6 +222,7 @@ function ControlPlaneApp() {
       /* no storage */
     }
     storageRemove(LAST_ROUTE_KEY);
+    forgetTabs();
     noteWorkspace('');
   }, [authState]);
   // Right-hand info column in the session workspace.
@@ -412,6 +414,16 @@ function ControlPlaneApp() {
       at: number;
     } | null
   >(null);
+  /**
+   * Sessions started here that HAVE their id but are not in the machine's
+   * inventory yet (a few seconds; longer on a machine with a big corpus).
+   * `pendingNew` covers only the newest start, and only while the socket's one
+   * `active` still names it: a second chat started in another column, or
+   * another tab picked in a single view (which focuses that session), took the
+   * first one's summary away — its column was not drawn (`gone`), its tab read
+   * the bare id «a1b2c3d4» and opening it said «не найдено» (02.12.2026).
+   */
+  const [started, setStarted] = useState<StartedSession[]>([]);
   // Sidebar search lives in the command palette (⌘K); the machine list is
   // always unfiltered.
   // Machine filter chips: narrow the side panel's list to one machine.
@@ -638,9 +650,17 @@ function ControlPlaneApp() {
     // automated session hidden from the lists must still open from a deep link.
     const real = c.findSession(selected.machineId, selected.sessionId);
     if (real) return real;
-    if (pendingNew && pendingNew.machineId === selected.machineId) return pendingSummary;
-    return undefined;
-  }, [selected, c.findSession, pendingNew, pendingSummary]);
+    // The placeholder, or the session it became — not any other session of
+    // that machine: `active` follows whatever this view focuses last.
+    if (
+      pendingNew &&
+      pendingNew.machineId === selected.machineId &&
+      (!selected.sessionId || pendingSummary?.sessionId === selected.sessionId)
+    ) {
+      return pendingSummary;
+    }
+    return startedSummary(started, selected.machineId, selected.sessionId);
+  }, [selected, c.findSession, pendingNew, pendingSummary, started]);
 
   /** A session for a split pane: the inventory's, or the one just started when
    *  its real id has arrived but the inventory has not caught up yet — for its
@@ -651,7 +671,7 @@ function ControlPlaneApp() {
     if (pendingNew && pendingSummary && pendingNew.machineId === machineId && pendingSummary.sessionId === sessionId) {
       return pendingSummary;
     }
-    return undefined;
+    return startedSummary(started, machineId, sessionId);
   };
   const tabInfo = makeTabInfo(c, resolveSession);
   const newTabRoute = makeNewTabRoute(resolveSession);
@@ -665,9 +685,37 @@ function ControlPlaneApp() {
 
   // New session: swap the placeholder selection for the real id once the agent
   // reports it, and drop the placeholder once it lands in the inventory.
+  // The run the newest start opened: learned from `active` while it has no
+  // name yet, or while the placeholder is still on screen (then a named run on
+  // that machine can only be ours — `opened` and `session_started` may land in
+  // one render). What tells «the start got its name» apart from «this view
+  // moved to another session»: `active` carries both.
+  const newRun = useRef<{ at: number; runId: string } | null>(null);
   useEffect(() => {
     if (!pendingNew) return;
-    const realId = c.active?.sessionId;
+    const shown =
+      (selected?.sessionId === '' && selected.machineId === pendingNew.machineId) ||
+      (route.kind === 'columns' &&
+        route.panes.some((p) => p.kind === 'session' && !p.sessionId && p.machineId === pendingNew.machineId));
+    if (
+      newRun.current?.at !== pendingNew.at &&
+      c.active?.runId &&
+      c.active.machineId === pendingNew.machineId &&
+      (!c.active.sessionId || shown)
+    ) {
+      newRun.current = { at: pendingNew.at, runId: c.active.runId };
+    }
+    const ours = newRun.current?.at === pendingNew.at ? newRun.current.runId : undefined;
+    // Its name: from `active` while this view follows it, from the hub's run
+    // list once another tab took the view (the channel then lets it go).
+    // Without a known run, `active` — but only while the placeholder is still
+    // on screen: a view that moved on before the start was even acknowledged
+    // focuses another session, and that one is not the start's name.
+    const realId = ours
+      ? (c.active?.runId === ours ? c.active.sessionId : c.activeRuns.find((r) => r.runId === ours)?.sessionId) || undefined
+      : shown
+        ? c.active?.sessionId
+        : undefined;
     if (realId && selected?.sessionId === '' && selected.machineId === pendingNew.machineId) {
       // replace, not push: the placeholder URL is not a place you can go back to
       navigate({ kind: 'session', machineId: pendingNew.machineId, sessionId: realId }, { replace: true });
@@ -687,9 +735,52 @@ function ControlPlaneApp() {
     }
     if (realId) {
       const m = c.machines.find((x) => x.machine.machineId === pendingNew.machineId);
-      if (m?.sessions.some((s) => s.sessionId === realId)) setPendingNew(null);
+      if (m?.sessions.some((s) => s.sessionId === realId)) {
+        setPendingNew(null);
+      } else if (ours || shown) {
+        // Named, not listed yet: keep it resolvable after `active` moves on,
+        // and give a placeholder tab left behind its real id.
+        const name = realId;
+        const from = pendingNew;
+        setStarted((prev) =>
+          prev.some((x) => x.machineId === from.machineId && x.sessionId === name)
+            ? prev
+            : [...prev, { ...from, sessionId: name, at: Date.now() }],
+        );
+        namePendingTabs(pendingNew.machineId, name);
+      }
+    } else if (ours && c.active?.runId !== ours && !c.activeRuns.some((r) => r.runId === ours)) {
+      // The start's run is gone without a name (refused, failed): nothing to
+      // wait for — a placeholder left must not hold «не найдено» off forever.
+      setPendingNew(null);
     }
-  }, [c.active, c.machines, pendingNew, selected, route]);
+  }, [c.active, c.activeRuns, c.machines, pendingNew, selected, route]);
+
+  // A start is not waited on forever. Named, it is in `started` by now and
+  // resolves from there; never named (refused, lost when the view moved before
+  // `opened`), there is nothing to wait for — and a placeholder held too long
+  // keeps «не найдено» off every session (`mainBody`).
+  useEffect(() => {
+    if (!pendingNew) return;
+    const t = window.setTimeout(
+      () => setPendingNew((p) => (p === pendingNew ? null : p)),
+      Math.max(0, pendingNew.at + PENDING_TTL_MS - Date.now()),
+    );
+    return () => window.clearTimeout(t);
+  }, [pendingNew]);
+
+  // A started session leaves the list once its machine lists it; one never
+  // listed expires at lookup (`startedSummary`) and is swept here.
+  useEffect(() => {
+    if (!started.length) return;
+    const now = Date.now();
+    const left = started.filter(
+      (x) =>
+        now - x.at < STARTED_TTL_MS &&
+        !c.machines.find((m) => m.machine.machineId === x.machineId)?.sessions.some((s) => s.sessionId === x.sessionId),
+    );
+    if (left.length !== started.length) setStarted(left);
+  }, [c.machines, started]);
 
   // When the last start left this browser, and not yet answered with an id.
   // A REF, not the `pendingNew` state the guard below also reads: two presses
