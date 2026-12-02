@@ -215,7 +215,7 @@ fn clean_label(raw: &str) -> String {
     }
 }
 
-/// `pa***@a.test`.
+/// `an***@example.com`.
 pub(crate) fn mask_email(email: &str) -> String {
     match email.split_once('@') {
         Some((local, domain)) if !local.is_empty() => {
@@ -1109,7 +1109,8 @@ mod tests {
 
     fn store() -> (WorkspaceStore, String, String) {
         let s = WorkspaceStore::open_memory();
-        s.ensure_user(USER, "owner@x.test", Some("Владелец")).unwrap();
+        s.ensure_user(USER, "anna@example.com", Some("Анна"))
+            .unwrap();
         s.activate_access(USER, "tests").unwrap();
         let token = s.create_auth_session(USER, 7).unwrap();
         s.mark_browser_session(&token);
@@ -1458,9 +1459,9 @@ mod tests {
 
     #[test]
     fn email_is_masked() {
-        assert_eq!(mask_email("owner@x.test"), "pa***@a.test");
-        assert_eq!(mask_email("a@a.test"), "a***@a.test");
-        assert_eq!(mask_email("ab@a.test"), "a***@a.test");
+        assert_eq!(mask_email("anna@example.com"), "an***@example.com");
+        assert_eq!(mask_email("a@example.com"), "a***@example.com");
+        assert_eq!(mask_email("ab@example.com"), "a***@example.com");
         assert_eq!(mask_email("nonsense"), "***");
     }
 
@@ -1534,8 +1535,8 @@ mod tests {
         let (status, claimed, _) = claim_http(&st, PEER, body).await;
         assert_eq!(status, StatusCode::OK, "{claimed}");
         assert_eq!(claimed["pairingId"], id);
-        assert_eq!(claimed["account"]["emailMasked"], "pa***@a.test");
-        assert_eq!(claimed["account"]["name"], "Владелец");
+        assert_eq!(claimed["account"]["emailMasked"], "an***@example.com");
+        assert_eq!(claimed["account"]["name"], "Анна");
         let number = claimed["matchNumber"].as_i64().unwrap();
 
         // The web sees the device and the same number.
