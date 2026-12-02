@@ -891,7 +891,21 @@ Per-user identity, workspaces and roles (owner / manager / member), project
 shares, device enrollment (one-time codes → revocable device credentials, the
 fleet token kept as a legacy escape) and the `audit_events` log all exist today
 ([server-rs/src/workspace.rs](server-rs/src/workspace.rs),
-[workspace_api.rs](server-rs/src/workspace_api.rs)). The community rollout
+[workspace_api.rs](server-rs/src/workspace_api.rs)). Besides reads, takeovers,
+terminals, files and shares, the log keeps what people ask of the agent:
+`session.started` (who started the session, its folder and the settings they
+chose; written when the agent accepts the start and names the session, the run id
+in the metadata),
+`run.input` (a turn a person typed, a new session's first prompt and push and
+watch replies included: character and attachment counts, never the text, which
+stays in the transcript) and `run.tool_decision` (a person's answer to a tool
+card). On a private machine the agent acts on the envelope, so these rows say
+`sealed` instead of repeating the clear copies. Turns and answers stay out of the
+default feed (`GET /api/workspaces/{id}/audit`, 250 rows) and are read with
+`?action=`; `?before=<createdAt>` pages back. Answers the agent gives by itself
+(`CC_REMOTE_AUTO_APPROVE`) never reach the hub and are not in it. Rows written for
+a socket opened with a tool session (`mint-tool-session`) carry its label as
+`via: "tool:<note>"`, so they are told from what the person did themselves. The community rollout
 added on top of them: `user_access` behind a single gate, self-serve teams,
 hub-managed gateway seats and a sandbox provisioning queue (next section). MFA
 is not there; Postgres is still open. Claude itself authenticates with your

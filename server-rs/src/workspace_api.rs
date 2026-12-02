@@ -569,11 +569,17 @@ pub(crate) async fn api_remove_project(
 
 pub(crate) async fn api_audit(
     AxumPath(workspace_id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
     let actor = gate!(authenticated_user(&headers, &st));
-    match st.workspaces.audit_events(&actor, &workspace_id) {
+    let action = params.get("action").map(String::as_str);
+    let before = params.get("before").and_then(|b| b.parse::<i64>().ok());
+    match st
+        .workspaces
+        .audit_page(&actor, &workspace_id, action, before)
+    {
         Ok(value) => Json(json!({"events":value})).into_response(),
         Err(error) => refusal(StatusCode::FORBIDDEN, error),
     }

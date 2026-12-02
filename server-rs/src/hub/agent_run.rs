@@ -102,6 +102,10 @@ impl Hub {
                 if result.is_ok() {
                     self.refresh_session_owner(&machine, session);
                 }
+                // `session_started` may have been lost with the socket.
+                if matches!(result, Ok(false)) {
+                    self.audit_started(run, session);
+                }
                 result.map(|_| ())
             }
             _ => return,
@@ -111,6 +115,14 @@ impl Hub {
         }
         self.erased_sessions = self.workspaces.erased_session_keys().ok();
         self.send_to(conn, &json!({"type":"session_origin_ack","runId":run}));
+    }
+
+    /// The agent named the session of a run a person started: one row per start,
+    /// whichever frame says it first.
+    fn audit_started(&mut self, run_id: &str, session_id: &str) {
+        if let Some((access, meta)) = self.pending_starts.remove(run_id) {
+            self.audit_as(&access, "session.started", "session", session_id, meta);
+        }
     }
 
     /// Reconcile what we believe this machine is running against what it says.
@@ -709,6 +721,7 @@ impl Hub {
                 },
             );
         }
+        self.audit_started(&run_id, &session_id);
         self.task_links_on_session_started(&run_id, &session_id);
         self.to_run_browsers(
             &run_id,

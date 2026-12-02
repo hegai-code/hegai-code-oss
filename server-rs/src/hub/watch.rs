@@ -295,6 +295,14 @@ impl Hub {
                     frame["by"] = by;
                 }
                 self.send_to_agent(&machine_id, &frame);
+                self.audit_decision(
+                    &access,
+                    &machine_id,
+                    &req.run_id,
+                    &d.request_id,
+                    Some(d.allow),
+                    None,
+                );
                 self.settle_tool_request(&req.run_id, Some(d.request_id));
             }
             Outcome::Input(text) => {
@@ -315,6 +323,8 @@ impl Hub {
                 }
                 self.send_to_agent(&machine_id, &input);
                 self.announce_user_turn(&req.run_id, turn);
+                let typed = turn_size(Some(&text), None, None);
+                self.audit_input(&access, &machine_id, &req.run_id, typed);
                 self.note_user_text(&req.run_id, &text);
             }
         }
@@ -747,7 +757,8 @@ impl Hub {
         if source.is_some_and(|s| s != known_source) {
             return Err(ActionError::BadRequest("source_mismatch"));
         }
-        self.resume_session(ResumeSpec {
+        let typed = turn_size(Some(&text), None, None);
+        let resumed = self.resume_session(ResumeSpec {
             sealed: None,
             machine_id: machine_id.to_string(),
             session_id: session_id.to_string(),
@@ -760,8 +771,8 @@ impl Hub {
             can_control: true,
             origin: Some("app".into()),
             run_by: run_by_of(&access),
-        })
-        .map_err(|frame| {
+        });
+        let run_id = resumed.map_err(|frame| {
             let message = frame["message"].as_str().unwrap_or_default();
             if frame["code"] == "run_active"
                 || message.starts_with("Session is live in")
@@ -778,6 +789,7 @@ impl Hub {
                 ActionError::SessionGone
             }
         })?;
+        self.audit_input(&access, machine_id, &run_id, typed);
         // No ownership stamp: a run with no recorded owner is the person's when
         // the device is theirs (`is_callers`), and the push falls back to the
         // machine owner, so nothing depends on an in-memory stamp.

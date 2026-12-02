@@ -298,6 +298,23 @@ pub(crate) fn migrate_ui_scope_column(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// `audit_page`'s query: ?1 workspace, ?2 `before`, ?3 viewer, ?4 action. The
+/// feed's `NOT IN` is spelled exactly as in the `audit_workspace_feed` index,
+/// or SQLite would not use it.
+fn audit_page_sql(by_action: bool, owner: bool) -> String {
+    let what = if by_action {
+        "a.action=?4 AND a.action NOT IN ('support.ui','support.http')"
+    } else {
+        "a.action NOT IN ('support.ui','support.http','run.input','run.tool_decision') AND ?4 IS NULL"
+    };
+    let whose = if owner {
+        "?3 IS NOT NULL"
+    } else {
+        "(a.actor_user_id=?3 OR json_extract(a.metadata_json,'$.machineId') IN (SELECT machine_id FROM devices WHERE owner_user_id=?3))"
+    };
+    format!("SELECT a.audit_event_id,a.actor_user_id,u.full_name,u.email,a.action,a.target_kind,a.target_id,a.metadata_json,a.created_at FROM audit_events a LEFT JOIN users u ON u.user_id=a.actor_user_id WHERE a.workspace_id=?1 AND a.created_at<=?2 AND {what} AND {whose} ORDER BY a.created_at DESC LIMIT 250")
+}
+
 /// Why a folder that a list closed cannot simply be published again.
 /// A private machine's content is ciphertext to the hub (docs/E2EE.md): there
 /// is nothing a teammate could read, and a share would only suggest otherwise.
@@ -650,6 +667,8 @@ impl WorkspaceStore {
               FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS audit_workspace_recent ON audit_events(workspace_id,created_at DESC);
+            CREATE INDEX IF NOT EXISTS audit_workspace_action ON audit_events(workspace_id,action,created_at DESC);
+            CREATE INDEX IF NOT EXISTS audit_workspace_feed ON audit_events(workspace_id,created_at DESC) WHERE action NOT IN ('support.ui','support.http','run.input','run.tool_decision');
             CREATE INDEX IF NOT EXISTS project_shares_machine ON project_shares(machine_id,workspace_id);
             CREATE TABLE IF NOT EXISTS memories (
               memory_id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL,
@@ -2567,18 +2586,28 @@ impl WorkspaceStore {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub fn audit_events(&self, actor: &str, workspace_id: &str) -> Result<Vec<Value>, String> {
+        self.audit_page(actor, workspace_id, None, None)
+    }
+
+    /// The team's audit log, newest first, 250 rows a call. Without `action` it
+    /// is the feed: one row per typed turn or tool answer would push takeovers,
+    /// role changes and invitations out of it, so those are read by asking for
+    /// their action. `before` (a `createdAt`, inclusive) pages back.
+    pub fn audit_page(
+        &self,
+        actor: &str,
+        workspace_id: &str,
+        action: Option<&str>,
+        before: Option<i64>,
+    ) -> Result<Vec<Value>, String> {
         let role = self.require_member(actor, workspace_id)?;
         let conn = self
             .conn
             .lock()
             .map_err(|_| "workspace database lock poisoned".to_string())?;
-        let base = "SELECT a.audit_event_id,a.actor_user_id,u.full_name,u.email,a.action,a.target_kind,a.target_id,a.metadata_json,a.created_at FROM audit_events a LEFT JOIN users u ON u.user_id=a.actor_user_id";
-        let sql = if role == "owner" {
-            format!("{base} WHERE a.workspace_id=?1 AND a.action NOT IN ('support.ui','support.http') ORDER BY a.created_at DESC LIMIT 250")
-        } else {
-            format!("{base} WHERE a.workspace_id=?1 AND a.action NOT IN ('support.ui','support.http') AND (a.actor_user_id=?2 OR json_extract(a.metadata_json,'$.machineId') IN (SELECT machine_id FROM devices WHERE owner_user_id=?2)) ORDER BY a.created_at DESC LIMIT 250")
-        };
+        let sql = audit_page_sql(action.is_some(), role == "owner");
         let mut stmt = conn.prepare(&sql).map_err(db_err)?;
         let map_row = |r: &rusqlite::Row<'_>| {
             let full: Option<String> = r.get(2)?;
@@ -2590,13 +2619,12 @@ impl WorkspaceStore {
             }
             Ok(v)
         };
-        let rows = if role == "owner" {
-            stmt.query_map(params![workspace_id], map_row)
-                .map_err(db_err)?
-        } else {
-            stmt.query_map(params![workspace_id, actor], map_row)
-                .map_err(db_err)?
-        };
+        let rows = stmt
+            .query_map(
+                params![workspace_id, before.unwrap_or(i64::MAX), actor, action],
+                map_row,
+            )
+            .map_err(db_err)?;
         Ok(rows.filter_map(Result::ok).collect())
     }
 
@@ -4055,6 +4083,86 @@ mod tests {
             Some("/home/sb/work/app-two")
         ));
     }
+    /// A row per typed turn must not push a takeover out of the feed: such rows
+    /// are read by action, pages go back by `before`, and both reads are served
+    /// by an index instead of walking every turn under the store's lock.
+    #[test]
+    fn turns_stay_out_of_the_audit_feed_and_are_read_by_action() {
+        let s = WorkspaceStore::open_memory();
+        s.ensure_user("owner", "o@x", None).unwrap();
+        s.ensure_user("member", "m@x", None).unwrap();
+        let w = s.create_organization("owner", "Team", "owner").unwrap();
+        let wid = w["workspaceId"].as_str().unwrap();
+        let invite = s.invite("owner", wid, "m@x", "member").unwrap();
+        s.accept_invitation("member", invite["token"].as_str().unwrap())
+            .unwrap();
+        {
+            let conn = s.conn.lock().unwrap();
+            let add = |id: &str, actor: &str, action: &str, at: i64| {
+                conn.execute("INSERT INTO audit_events(audit_event_id,workspace_id,actor_user_id,action,target_kind,target_id,created_at) VALUES(?1,?2,?3,?4,'run','r',?5)", params![id, wid, actor, action, at]).unwrap();
+            };
+            add("takeover", "owner", "session.takeover", 1);
+            for i in 0..300 {
+                add(&format!("in{i}"), "owner", "run.input", 1000 + i);
+                add(&format!("td{i}"), "owner", "run.tool_decision", 1000 + i);
+            }
+            add("mine", "member", "run.input", 5000);
+            add("support", "owner", "support.ui", 6000);
+        }
+        let ids = |actor: &str, action: Option<&str>, before: Option<i64>| -> Vec<String> {
+            s.audit_page(actor, wid, action, before)
+                .unwrap()
+                .iter()
+                .map(|e| e["auditEventId"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let feed = s.audit_page("owner", wid, None, None).unwrap();
+        assert!(feed.iter().any(|e| e["action"] == "session.takeover"));
+        assert!(feed.iter().all(|e| e["action"] != "run.input"
+            && e["action"] != "run.tool_decision"
+            && e["action"] != "support.ui"));
+
+        let page = ids("owner", Some("run.input"), None);
+        assert_eq!(page.len(), 250);
+        assert_eq!(page[0], "mine", "newest first");
+        assert_eq!(
+            ids("owner", Some("run.input"), Some(1001)),
+            ["in1", "in0"],
+            "`before` is inclusive"
+        );
+        assert_eq!(ids("member", Some("run.input"), None), ["mine"]);
+        assert!(
+            ids("owner", Some("support.ui"), None).is_empty(),
+            "asking for the action does not open support rows"
+        );
+        assert!(s
+            .audit_page("stranger", wid, Some("run.input"), None)
+            .is_err());
+
+        let conn = s.conn.lock().unwrap();
+        for (by_action, owner, index) in [
+            (true, true, "audit_workspace_action"),
+            (true, false, "audit_workspace_action"),
+            (false, true, "audit_workspace_feed"),
+            (false, false, "audit_workspace_feed"),
+        ] {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    super::audit_page_sql(by_action, owner)
+                ))
+                .unwrap();
+            let plan: Vec<String> = stmt
+                .query_map(params![wid, i64::MAX, "member", "run.input"], |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let plan = plan.join("; ");
+            assert!(plan.contains(index), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "no sort: {plan}");
+        }
+    }
+
     /// Revoking has to actually turn the machine away. It used to only hide it
     /// from the UI, so an agent on the shared fleet token reconnected for hours
     /// after being revoked — visible in the hub log, invisible in the product.

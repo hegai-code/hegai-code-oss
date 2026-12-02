@@ -1288,6 +1288,9 @@ struct Hub {
     /// The last idle-push digest per session (`"machine::session"`), for the
     /// watch inbox. Bounded by `WATCH_DIGESTS_MAX`; lost on a restart.
     watch_digests: HashMap<String, WatchDigest>,
+    /// run id -> who asked for a new session and how, until the agent names it
+    /// (`session.started` in the audit log). Not kept across a hub restart.
+    pending_starts: HashMap<String, (UiAccess, Value)>,
     /// Live Activity tokens and aggregation (`live_activity.rs`).
     live: crate::live_activity::LiveRegistry,
     /// Some run's state moved since the Live Activity snapshots were taken.
@@ -1578,6 +1581,7 @@ impl Hub {
             push_devices: HashMap::new(),
             watch_cfg: None,
             watch_digests: HashMap::new(),
+            pending_starts: HashMap::new(),
             live,
             live_dirty: Cell::new(true),
             live_grace_until_ms: now_ms() + LIVE_START_GRACE_MS,
@@ -5490,8 +5494,14 @@ impl Hub {
             files.as_ref(),
         );
 
+        // A message may ride the open itself: it is a typed turn like any other.
+        let sealed = sealed_turn(v);
+        let typed = match &sealed {
+            Some(_) => Some(json!({"sealed": true})),
+            None => turn_size(message.as_deref(), images.as_ref(), files.as_ref()),
+        };
         let spec = ResumeSpec {
-            sealed: sealed_turn(v),
+            sealed,
             machine_id: machine_id.clone(),
             session_id: session_id.clone(),
             message,
@@ -5523,6 +5533,7 @@ impl Hub {
                 json!({"machineId": machine_id, "runId": run_id}),
             );
         }
+        self.audit_typed(conn, &machine_id, &run_id, typed);
     }
 
     /// Resume an existing session as a new run, with the viewer's own
@@ -5976,30 +5987,62 @@ impl Hub {
             .retain(|_, (_, user)| workspaces.support_gate(user));
     }
 
-    fn audit_ui(&self, conn: ConnId, action: &str, kind: &str, target: &str, meta: Value) {
+    fn audit_ui(&self, conn: ConnId, action: &str, kind: &str, target: &str, mut meta: Value) {
         if let Some(access) = self.ui_access.get(&conn) {
-            // What someone does on their OWN machine goes to their personal
-            // log, whichever workspace the socket landed in. A team owner
-            // reads the team log in full (`audit_events`), not root by root,
-            // so routing by "is the machine shared here" would leak a private
-            // cwd or session id from outside the shared root. This is where
-            // these rows always went for anyone who landed in «Моя работа»;
-            // teammates' actions on a shared machine still go to the team.
-            let own_machine = meta
-                .get("machineId")
-                .and_then(Value::as_str)
-                .and_then(|m| self.workspaces.device_owner(m).ok().flatten())
-                .is_some_and(|owner| owner == access.user_id);
-            let workspace = own_machine
-                .then(|| self.workspaces.personal_workspace_of(&access.user_id))
-                .flatten()
-                .unwrap_or_else(|| access.workspace_id.clone());
-            if let Err(e) =
-                self.workspaces
-                    .audit(&workspace, &access.user_id, action, kind, target, &meta)
-            {
-                eprintln!("[hub] audit {action} failed: {e}");
-            }
+            self.mark_tool_session(conn, &mut meta);
+            self.audit_as(access, action, kind, target, meta);
+        }
+    }
+
+    /// A tool session (`mint-tool-session`) acts as the person it was minted
+    /// for; `via` tells its rows from what they did themselves. Nobody can label
+    /// their own sign-in `tool:…` (`device_label` is a fixed vocabulary).
+    fn mark_tool_session(&self, conn: ConnId, meta: &mut Value) {
+        let label = self
+            .ui_sessions
+            .get(&conn)
+            .and_then(|s| self.workspaces.session_label(s))
+            .filter(|label| label.starts_with("tool:"));
+        if let Some(label) = label {
+            meta["via"] = json!(label);
+        }
+    }
+
+    /// An audit row for a person; `audit_ui` is the same for whoever is behind a
+    /// socket.
+    fn audit_as(&self, access: &UiAccess, action: &str, kind: &str, target: &str, meta: Value) {
+        // What someone does on their OWN machine goes to their personal
+        // log, whichever workspace the socket landed in. A team owner
+        // reads the team log in full (`audit_events`), not root by root,
+        // so routing by "is the machine shared here" would leak a private
+        // cwd or session id from outside the shared root. This is where
+        // these rows always went for anyone who landed in «Моя работа»;
+        // teammates' actions on a shared machine still go to the team.
+        let own_machine = meta
+            .get("machineId")
+            .and_then(Value::as_str)
+            .and_then(|m| self.workspaces.device_owner(m).ok().flatten())
+            .is_some_and(|owner| owner == access.user_id);
+        let personal = own_machine
+            .then(|| self.workspaces.personal_workspace_of(&access.user_id))
+            .flatten();
+        // No personal log to keep it in: ordinary work on one's own machine is
+        // not written to a team instead.
+        if own_machine
+            && personal.is_none()
+            && matches!(
+                action,
+                "session.started" | "run.input" | "run.tool_decision"
+            )
+        {
+            return;
+        }
+        let workspace = personal.unwrap_or_else(|| access.workspace_id.clone());
+        if let Err(e) =
+            self.workspaces
+                .audit(&workspace, &access.user_id, action, kind, target, &meta)
+        {
+            eprintln!("[hub] audit {action} failed: {e}");
         }
     }
 
@@ -6114,6 +6157,54 @@ impl Hub {
         if let Err(message) = self.spawn_session(spec) {
             self.send_to(conn, &json!({"type":"error","message":message}));
         }
+    }
+
+    /// One audit row per turn a person typed: who, which run and session, how
+    /// much (`turn_size`) — never the text, which lives in the transcript.
+    fn audit_input(&self, access: &UiAccess, machine_id: &str, run_id: &str, typed: Option<Value>) {
+        let Some(mut meta) = typed else { return };
+        meta["machineId"] = json!(machine_id);
+        if let Some(run) = self.runs.get(run_id).filter(|r| !r.session_id.is_empty()) {
+            meta["sessionId"] = json!(run.session_id);
+        }
+        self.audit_as(access, "run.input", "run", run_id, meta);
+    }
+
+    /// `audit_input` for a turn that came over a socket.
+    fn audit_typed(&self, conn: ConnId, machine_id: &str, run_id: &str, typed: Option<Value>) {
+        if let (Some(access), Some(mut meta)) = (self.ui_access.get(&conn), typed) {
+            self.mark_tool_session(conn, &mut meta);
+            self.audit_input(access, machine_id, run_id, Some(meta));
+        }
+    }
+
+    /// One audit row per answer to a tool card: any viewer who may drive the
+    /// run may answer. `allow: None` = sealed: the agent acts on the answer in
+    /// the envelope, so a clear one beside it must not be recorded as given.
+    fn audit_decision(
+        &self,
+        access: &UiAccess,
+        machine_id: &str,
+        run_id: &str,
+        request_id: &str,
+        allow: Option<bool>,
+        conn: Option<ConnId>,
+    ) {
+        let mut meta = json!({
+            "machineId": machine_id,
+            "requestId": request_id.chars().take(128).collect::<String>(),
+            "allow": allow,
+        });
+        if allow.is_none() {
+            meta["sealed"] = json!(true);
+        }
+        if let Some(conn) = conn {
+            self.mark_tool_session(conn, &mut meta);
+        }
+        if let Some(run) = self.runs.get(run_id).filter(|r| !r.session_id.is_empty()) {
+            meta["sessionId"] = json!(run.session_id);
+        }
+        self.audit_as(access, "run.tool_decision", "run", run_id, meta);
     }
 
     /// Birth of a run, with every authorization question already settled.
@@ -6301,6 +6392,27 @@ impl Hub {
                 source: source.clone(),
             },
         );
+        let typed = match &sealed {
+            Some(_) => Some(json!({"sealed": true})),
+            None => turn_size(user_text, images.as_ref(), files.as_ref()),
+        };
+        let mut started = json!({"machineId":machine_id,"runId":run_id});
+        // Sealed: the agent replaces these with the envelope's, so the clear
+        // copies are neither true nor ours to keep (docs/E2EE.md).
+        if private || sealed.is_some() {
+            started["sealed"] = json!(true);
+        } else {
+            started["cwd"] = json!(cwd.chars().take(512).collect::<String>());
+            for (key, value) in [
+                ("source", &source),
+                ("permissionMode", &permission_mode),
+                ("model", &model),
+            ] {
+                if let Some(value) = value {
+                    started[key] = json!(value);
+                }
+            }
+        }
         let mut cmd = json!({"type":"new_session","runId":run_id,"cwd":cwd});
         if require_gateway {
             cmd["requireGateway"] = json!(true);
@@ -6333,6 +6445,16 @@ impl Hub {
             cmd["files"] = fs;
         }
         self.send_to_agent(&machine_id, &cmd);
+        // A person's start is recorded when the agent accepts it and names the
+        // session (`audit_started`): a start it refuses made none.
+        if let Some(conn) = attach {
+            self.audit_typed(conn, &machine_id, &run_id, typed);
+            self.mark_tool_session(conn, &mut started);
+            if let Some(access) = self.ui_access.get(&conn).cloned() {
+                self.pending_starts
+                    .insert(run_id.clone(), (access, started));
+            }
+        }
         // Attach the browser to the run immediately via the empty-id `opened`.
         if let Some(conn) = attach {
             self.send_to(
@@ -6451,6 +6573,8 @@ impl Hub {
                 }
                 self.send_to_agent(&machine_id, &input);
                 self.announce_user_turn(&run_id, turn);
+                let typed = Some(json!({"sealed": true}));
+                self.audit_typed(conn, &machine_id, &run_id, typed);
             }
             "input" if self.machine_private(&machine_id) => {
                 if v.get("text")
@@ -6496,6 +6620,12 @@ impl Hub {
                 }
                 self.send_to_agent(&machine_id, &input);
                 self.announce_user_turn(&run_id, turn);
+                let typed = turn_size(
+                    v.get("text").and_then(Value::as_str),
+                    input.get("images"),
+                    input.get("files"),
+                );
+                self.audit_typed(conn, &machine_id, &run_id, typed);
                 if let Some(text) = v.get("text").and_then(Value::as_str) {
                     self.note_user_text(&run_id, text);
                 }
@@ -6529,10 +6659,12 @@ impl Hub {
                     );
                     return;
                 }
+                // Read once: what is logged is what the agent is sent.
+                let allow = v.get("allow").and_then(Value::as_bool).unwrap_or(false);
                 let mut decision = json!({
                         "type":"tool_decision",
                         "requestId": v.get("requestId").cloned().unwrap_or(Value::Null),
-                        "allow": v.get("allow").cloned().unwrap_or(Value::Bool(false)),
+                        "allow": allow,
                         // Carries an AskUserQuestion answer / approved-plan selection back
                         // to the SDK. clean() strips it when null so zod's optional (T |
                         // absent, never null) stays satisfied.
@@ -6555,6 +6687,16 @@ impl Hub {
                     decision["by"] = by;
                 }
                 self.send_to_agent(&machine_id, &decision);
+                if let Some(access) = self.ui_access.get(&conn) {
+                    self.audit_decision(
+                        access,
+                        &machine_id,
+                        &run_id,
+                        v.get("requestId").and_then(Value::as_str).unwrap_or(""),
+                        sealed_turn(v).is_none().then_some(allow),
+                        Some(conn),
+                    );
+                }
                 // Forget the pending approval and tell the other viewers.
                 self.settle_tool_request(&run_id, v.field_string("requestId"));
             }
@@ -6633,6 +6775,7 @@ impl Hub {
     }
 
     fn release_run(&mut self, run_id: &str) {
+        self.pending_starts.remove(run_id);
         // Whatever the reason for the release, this run is no longer a candidate
         // for re-adoption — drop it from the orphan list so the map can't leak.
         self.orphaned_runs.remove(run_id);
