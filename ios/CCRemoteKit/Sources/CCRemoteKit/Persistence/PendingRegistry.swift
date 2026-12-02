@@ -31,6 +31,7 @@ public final class PendingRegistry<Value, Context> {
         timeoutError: Error,
         startError: Error,
         onReject: (() -> Void)? = nil,
+        timeoutSeconds override: TimeInterval? = nil,
         start: () -> Bool
     ) async throws -> Value {
         try await withTaskCancellationHandler {
@@ -40,7 +41,7 @@ public final class PendingRegistry<Value, Context> {
             }
             return try await withCheckedThrowingContinuation { continuation in
                 precondition(entries[id] == nil, "duplicate pending id: \(id)")
-                let timeout = timeoutSeconds
+                let timeout = override ?? timeoutSeconds
                 let timeoutTask = Task { [weak self] in
                     try? await Task.sleep(for: .seconds(timeout))
                     guard !Task.isCancelled else { return }

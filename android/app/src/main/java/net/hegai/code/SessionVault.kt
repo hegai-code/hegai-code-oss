@@ -36,4 +36,6 @@ class SessionVault(context: Context, storage: String = "session") {
         check(prefs.edit().putString("sealed", Base64.encodeToString(cipher.iv + cipher.doFinal(token.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)).commit())
     }
     fun clear(): Boolean = prefs.edit().clear().commit()
+    /** [clear] plus the Keystore key: for a vault that belongs to a forgotten profile. */
+    fun destroy() { clear(); runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(alias) } }
 }

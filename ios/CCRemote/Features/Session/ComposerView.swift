@@ -57,6 +57,9 @@ struct ComposerView<SettingsControl: View>: View {
     /// up by the hub, which would read the words it must not read, and a draft is
     /// not parked in UserDefaults - neither is offered here.
     var privateMachine: Bool = false
+    /// Хост знает, что отправка сейчас не сработает (нет проекта, машина не в сети), и
+    /// сам показывает причину текстом: кнопка при этом выглядит и является неактивной.
+    var sendBlocked: Bool = false
     private var allowsDictation: Bool { !privateMachine }
     private let settingsControl: () -> SettingsControl
 
@@ -70,6 +73,7 @@ struct ComposerView<SettingsControl: View>: View {
          showsRunControls: Bool = true, overlaysTranscript: Bool = true, migratesDraftFrom: String? = nil,
          polishContext: ((String) -> PolishRequest)? = nil,
          privateMachine: Bool = false,
+         sendBlocked: Bool = false,
          @ViewBuilder settingsControl: @escaping () -> SettingsControl = { EmptyView() }) {
         self.isActive = isActive
         self.draftKey = draftKey
@@ -87,6 +91,7 @@ struct ComposerView<SettingsControl: View>: View {
         self.migratesDraftFrom = migratesDraftFrom
         self.polishContext = polishContext
         self.privateMachine = privateMachine
+        self.sendBlocked = sendBlocked
         self.settingsControl = settingsControl
     }
 
@@ -398,7 +403,7 @@ struct ComposerView<SettingsControl: View>: View {
             }
         } else {
             if canSend {
-                SendCircle(round: true, size: Theme.composerActionSize) { send() }
+                SendCircle(round: true, enabled: !sendBlocked, size: Theme.composerActionSize) { send() }
                     .disabled(client.isChangingModel)
                     .accessibilityLabel(isActive ? "Отправить" : "Продолжить")
             } else if showsRunControls, client.busy {
@@ -577,7 +582,7 @@ struct ComposerView<SettingsControl: View>: View {
         guard !text.isEmpty || !imgs.isEmpty else { return }
         // Only clear on a successful send — otherwise keep the draft + images so the
         // "not connected, try again" toast is actually actionable.
-        guard !client.isChangingModel, onSend(text, imgs) else { return }
+        guard !sendBlocked, !client.isChangingModel, onSend(text, imgs) else { return }
         dropPolish()
         dropUnrecognized()
         draft = ""

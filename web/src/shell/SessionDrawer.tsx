@@ -148,6 +148,7 @@ export function SessionDrawer({
           onDrillChange={setDrilled}
           onSessionMenu={onSessionMenu}
           viewerId={viewerId}
+          rpc={c.rpc}
         />
         {/* Starting work is the one ACTION in a panel that is otherwise a list of
             places, so it sits apart from them — at the bottom edge, where a

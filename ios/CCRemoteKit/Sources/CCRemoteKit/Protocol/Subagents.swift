@@ -332,6 +332,15 @@ public enum SubagentFormat {
         return quiet >= quietAfterMs ? quiet : nil
     }
 
+    /// «12 вызовов · 41k токенов» — во что обошлась работа, для раскрытой карточки (web `costOf`).
+    public static func cost(_ agent: Subagent?) -> [String] {
+        guard let agent else { return [] }
+        var parts: [String] = []
+        if let uses = agent.toolUses { parts.append("\(uses) \(plural(uses, "вызов", "вызова", "вызовов"))") }
+        if let tokens = agent.tokens, tokens > 0 { parts.append("\(Self.tokens(tokens)) токенов") }
+        return parts
+    }
+
     /// «12 вызовов · 41k токенов · 1:23» (web `Meta`).
     public static func meta(_ agent: Subagent, nowMs: Double) -> String {
         var parts: [String] = []

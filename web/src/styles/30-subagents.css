@@ -22,7 +22,6 @@
   font-size: var(--size-small); color: var(--text);
 }
 .sa-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.sa-kind { font-size: var(--size-meta); color: var(--text-muted); flex: 0 0 auto; }
 .sa-desc { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sa-card .sa-desc { font-size: var(--size-card); font-weight: 600; line-height: 1.4; }
 .sa-meta { flex: 0 0 auto; font-size: var(--size-meta); color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -56,6 +55,26 @@
 .sa-recap .sa-stream { margin: 0 14px 12px 17px; }
 .sa-chev { flex: 0 0 auto; color: var(--text-faint); transition: transform var(--dur) var(--ease); }
 .sa-recap.open .sa-chev { transform: rotate(180deg); }
+/* A sub-agent's card folds to one line (01.12.2026, by request): mark, task,
+   the step it is on, plan and clock, a caret. The whole line is the button;
+   opened, the card shows who, the steps, the report and its actions. */
+.sa-card.sa-fold { padding: 0; gap: 0; }
+.sa-fold-head {
+  all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0;
+  padding: 8px 14px; cursor: pointer; border-radius: var(--radius-md);
+}
+.sa-fold-head:hover { background: var(--surface-hover); }
+.sa-fold-head:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.sa-card.sa-fold .sa-desc { flex: 0 1 auto; }
+.sa-card.sa-fold.open .sa-desc { flex: 1 1 auto; }
+.sa-fold-now {
+  flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: var(--size-meta); color: var(--text-faint);
+}
+.sa-fold-head .sa-meta { margin-left: auto; }
+.sa-fold.open .sa-chev { transform: rotate(180deg); }
+.sa-fold-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 0 14px 12px; }
+.sa-fold-body .sa-who { margin-top: -4px; }
 .sa-summary {
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   font-size: var(--size-meta); line-height: 1.5; color: var(--text-muted); white-space: pre-wrap; overflow-wrap: anywhere; padding-left: 16px;
@@ -82,10 +101,19 @@ svg.sa-mark.stopped { color: var(--text-faint); }
 
 .sa-panel {
   display: flex; flex-direction: column; gap: 4px; margin: 8px 0 2px; max-width: var(--chat-measure);
-  background: var(--surface-sunken); border-radius: var(--radius-sm); padding: 8px 12px;
+  background: var(--surface-sunken); border-radius: var(--radius-sm); padding: 4px 12px;
 }
 .sa-panel-head { display: flex; align-items: center; gap: 8px; font-size: var(--size-meta); color: var(--text-muted); }
 .sa-panel-head .sa-link { margin-left: auto; }
+.sa-panel-toggle {
+  all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 24px;
+  cursor: pointer; font-size: var(--size-meta); color: var(--text-muted); border-radius: 4px;
+}
+.sa-panel-toggle:hover { color: var(--text); }
+.sa-panel-toggle:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.sa-panel-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sa-panel.open .sa-chev { transform: rotate(180deg); }
+.sa-panel-failed { color: var(--red); }
 .sa-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
 .sa-row { display: flex; flex-direction: column; gap: 2px; font-size: var(--size-small); min-width: 0; }
 .sa-row-line { display: flex; align-items: center; gap: 10px; min-height: 28px; min-width: 0; }
@@ -102,7 +130,7 @@ svg.sa-mark.stopped { color: var(--text-faint); }
 .sa-count { flex: 0 0 auto; font-size: var(--size-meta); color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .sa-owner { flex: 0 1 auto; font-size: var(--size-meta); color: var(--text-faint); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sa-row-now { font-size: var(--size-meta); color: var(--text-faint); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-@media (pointer: coarse) { .sa-row { min-height: 44px; } .sa-link { padding: 10px 0; } }
+@media (pointer: coarse) { .sa-row { min-height: 44px; } .sa-link { padding: 10px 0; } .sa-fold-head, .sa-panel-toggle { min-height: 44px; } }
 /* A phone has no room for task and counters on one line: the task keeps the
    line, the counters drop under it, the panel row's actions too. */
 @media (max-width: 560px) {
@@ -112,6 +140,11 @@ svg.sa-mark.stopped { color: var(--text-faint); }
   .sa-row-line { flex-wrap: wrap; row-gap: 0; padding: 4px 0; }
   .sa-row-main { flex-basis: calc(100% - 20px); }
   .sa-row-now { display: none; }
+  /* A folded line stays one line on a phone: task, clock, caret. */
+  .sa-head.sa-fold-head, .sa-head.sa-recap-head { flex-wrap: nowrap; }
+  .sa-head.sa-fold-head .sa-desc, .sa-head.sa-recap-head .sa-desc { flex: 1 1 auto; flex-basis: auto; }
+  .sa-head.sa-fold-head .sa-meta, .sa-head.sa-recap-head .sa-meta { flex-basis: auto; padding-left: 0; }
+  .sa-fold:not(.open) .sa-fold-now { display: none; }
   .sa-row .sa-meta { margin-right: auto; }
 }
 

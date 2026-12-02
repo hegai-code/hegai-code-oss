@@ -361,6 +361,7 @@ struct TranscriptRowView: View, Equatable {
                             }
                         }
                 }
+                .modifier(FileLinksInSheet())
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
             }

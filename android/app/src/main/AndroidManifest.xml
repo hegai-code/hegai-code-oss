@@ -1,7 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <queries><intent><action android:name="android.speech.RecognitionService" /></intent></queries>
+    <queries><intent><action android:name="android.speech.RecognitionService" /></intent>
+        <!-- Is there any app to view a downloaded file (answer file links)? Otherwise the share sheet. -->
+        <intent><action android:name="android.intent.action.VIEW" /><data android:mimeType="*/*" /></intent></queries>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application android:name=".HegaiApplication" android:allowBackup="false" android:label="Hegai Code"
         android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:enableOnBackInvokedCallback="true" android:supportsRtl="true"

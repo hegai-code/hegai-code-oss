@@ -29,7 +29,10 @@ object PreviewPaths {
 
     private class Word(val start: Int, val end: Int, val text: String)
 
-    fun find(text: String): List<String> {
+    fun find(text: String): List<String> = find(text, extensions)
+
+    /** Same scan for another extension list (the file chips: `FileLinks.extensions`). */
+    fun find(text: String, exts: Set<String>): List<String> {
         if (!text.contains('.')) return emptyList()
         val chars = stripUrls(text).toCharArray()
         val hits = mutableListOf<Pair<Int, String>>()
@@ -50,7 +53,7 @@ object PreviewPaths {
             if (end < 0 || chars[end] != close || (c == ']' && !(end + 1 < chars.size && chars[end + 1] == ')'))) { i++; continue }
             val stop = if (c == ']') end + 1 else end
             val inner = String(chars, start, end - start).trim(' ', '\t')
-            if (inner.contains(' ')) spanPath(inner)?.let { path ->
+            if (inner.contains(' ')) spanPath(inner, exts)?.let { path ->
                 hits += i to path
                 for (k in i..stop) chars[k] = ' '
             }
@@ -58,7 +61,7 @@ object PreviewPaths {
         }
         val words = tokens(chars)
         for ((n, w) in words.withIndex()) {
-            var path = candidate(w.text) ?: continue
+            var path = candidate(w.text, exts) ?: continue
             var at = w.start
             if (!isAbsolute(path) && n > 0) {
                 val prev = words[n - 1]
@@ -108,9 +111,9 @@ object PreviewPaths {
         return true
     }
 
-    private fun spanPath(inner: String): String? {
+    private fun spanPath(inner: String, exts: Set<String>): String? {
         if (inner.length > 4096 || inner.any { it in "<>\"`|*?\n" }) return null
-        if (extensionOf(inner) !in extensions) return null
+        if (extensionOf(inner) !in exts) return null
         if (fileName(inner).length <= extensionOf(inner).length + 1) return null
         if (isAbsolute(inner)) return if (inner.startsWith("//")) null else inner
         if (inner.lowercase().startsWith("www.")) return null
@@ -120,7 +123,7 @@ object PreviewPaths {
         return inner
     }
 
-    private fun candidate(token: String): String? {
+    private fun candidate(token: String, exts: Set<String>): String? {
         var s = token
         val colon = s.indexOf(':')
         if (colon > 0) {
@@ -132,7 +135,7 @@ object PreviewPaths {
         while (s.startsWith(":")) s = s.drop(1)
         if (s.length > 4096) return null
         val ext = extensionOf(s)
-        if (ext !in extensions) return null
+        if (ext !in exts) return null
         if (fileName(s).length <= ext.length + 1) return null
         if (isWindowsDrive(s)) return s
         if (s.startsWith("/")) return if (s.startsWith("//")) null else s
@@ -140,12 +143,12 @@ object PreviewPaths {
         return if (s.contains('/') || s.contains('\\')) s else null
     }
 
-    private fun isWindowsDrive(path: String): Boolean {
+    internal fun isWindowsDrive(path: String): Boolean {
         if (path.length < 3) return false
         return path[0].code < 128 && path[0].isLetter() && path[1] == ':' && (path[2] == '\\' || path[2] == '/')
     }
 
-    private fun extensionOf(path: String): String {
+    internal fun extensionOf(path: String): String {
         val name = fileName(path)
         val dot = name.lastIndexOf('.')
         return if (dot <= 0) "" else name.substring(dot + 1).lowercase()

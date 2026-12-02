@@ -28,13 +28,17 @@ import javax.crypto.spec.GCMParameterSpec
  * as AAD so entries cannot be swapped. The pairing code itself is imported once and never kept as text. The
  * unwrapped keys are held in memory for the life of the process (the cipher needs them): a rooted or debugged
  * device can read them, as it could any app's memory; the threat model is the hub, not the phone (docs/E2EE.md).
+ *
+ * One ring per server profile (docs/SERVER-PROFILES.md): `e2ee-ring-<profile id>.json`. The profile that inherited the
+ * pre-profiles storage reads the old `e2ee-ring.json` once and moves it to its own file. Another profile never sees a key.
  */
-class E2eeStore private constructor(context: Context) {
+class E2eeStore private constructor(context: Context, profileId: String, private val inheritsLegacy: Boolean) {
     class PairingException(message: String) : Exception(message)
 
     private class Entry(val kid: String, val machineId: String, val key: ByteArray, val addedAt: Long)
 
-    private val file = AtomicFile(File(context.noBackupFilesDir, "e2ee-ring.json"))
+    private val file = AtomicFile(File(context.noBackupFilesDir, "e2ee-ring-${safe(profileId)}.json"))
+    private val legacyFile = File(context.noBackupFilesDir, LEGACY_FILE)
     private val entries = LinkedHashMap<String, Entry>()
     /** Rows that did not unwrap this time (a Keystore hiccup): kept verbatim and written back, so one failure cannot erase a machine's key. */
     private val orphans = mutableListOf<JsonObject>()
@@ -50,7 +54,15 @@ class E2eeStore private constructor(context: Context) {
         override fun hasAny(): Boolean = synchronized(this@E2eeStore) { entries.isNotEmpty() }
     }
 
-    init { synchronized(this) { load(); publish() } }
+    init {
+        synchronized(this) {
+            val fromLegacy = inheritsLegacy && !file.baseFile.exists() && legacyFile.exists()
+            load(if (fromLegacy) AtomicFile(legacyFile) else file)
+            publish()
+            // Moved, not copied: the old file goes only once the new one is written (a failure repeats the move next time).
+            if (fromLegacy && (entries.isNotEmpty() || orphans.isNotEmpty()) && runCatching { persist() }.isSuccess) runCatching { legacyFile.delete() }
+        }
+    }
 
     private fun wrapKey(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -76,8 +88,8 @@ class E2eeStore private constructor(context: Context) {
         return cipher.doFinal(bytes.copyOfRange(12, bytes.size))
     }
 
-    private fun load() {
-        val rows = runCatching { wireJson.parseToJsonElement(String(file.readFully(), Charsets.UTF_8)).jsonObject["keys"] as? JsonArray }.getOrNull() ?: return
+    private fun load(source: AtomicFile) {
+        val rows = runCatching { wireJson.parseToJsonElement(String(source.readFully(), Charsets.UTF_8)).jsonObject["keys"] as? JsonArray }.getOrNull() ?: return
         for (row in rows) {
             val ok = runCatching {
                 val o = row.jsonObject
@@ -140,13 +152,48 @@ class E2eeStore private constructor(context: Context) {
         publish()
     }
 
+    /** Takes the keys [other] holds that this ring lacks (two profiles of one account were folded into one). Nothing is removed from [other]. */
+    fun absorb(other: E2eeStore) {
+        if (other === this) return
+        val theirs = synchronized(other) { other.entries.values.toList() }
+        synchronized(this) {
+            val added = theirs.filter { it.kid !in entries }
+            if (added.isEmpty()) return
+            added.forEach { entries[it.kid] = it }
+            try { persist() } catch (e: Exception) { added.forEach { entries.remove(it.kid) }; throw e }
+            publish()
+        }
+    }
+
     /** Sign-out of the app does NOT call this: keys belong to the device and the machine, not to a hub login. */
-    @Synchronized fun clearAll() { entries.clear(); orphans.clear(); runCatching { file.delete() }; publish() }
+    @Synchronized fun clearAll() {
+        entries.clear(); orphans.clear(); runCatching { file.delete() }
+        if (inheritsLegacy) runCatching { legacyFile.delete() }
+        publish()
+    }
 
     companion object {
         private const val ALIAS = "hegai-e2ee-ring"
-        @Volatile private var instance: E2eeStore? = null
-        /** One instance per process: two over the same file could each delete the other's in-flight write and lose a key. */
-        fun get(context: Context): E2eeStore = instance ?: synchronized(this) { instance ?: E2eeStore(context.applicationContext).also { instance = it } }
+        private const val LEGACY_FILE = "e2ee-ring.json"
+        private const val NONE = "none"
+        private fun safe(id: String) = id.filter { it.isLetterOrDigit() || it == '-' }.ifEmpty { NONE }
+        private val rings = HashMap<String, E2eeStore>()
+        /**
+         * The ring of one profile ([profileId] null: signed out, an empty ring). One instance per profile per process:
+         * two over the same file could each delete the other's in-flight write and lose a key.
+         */
+        fun forProfile(context: Context, profileId: String?): E2eeStore {
+            val id = profileId?.let(::safe) ?: NONE
+            val legacy = profileId != null && ProfileStore.get(context).load().legacyOwner == profileId
+            return synchronized(this) { rings.getOrPut(id) { E2eeStore(context.applicationContext, id, legacy) } }
+        }
+        /** The ring of the ACTIVE profile (what pushes are shown for). */
+        fun get(context: Context): E2eeStore = forProfile(context, ProfileStore.get(context).load().activeId)
+        /** A profile that was removed from the phone takes its keys with it (and only its own). */
+        fun destroy(context: Context, profileId: String, wasLegacyOwner: Boolean = false) {
+            forProfile(context, profileId).clearAll()
+            if (wasLegacyOwner) runCatching { File(context.applicationContext.noBackupFilesDir, LEGACY_FILE).delete() }
+            synchronized(this) { rings.remove(safe(profileId)) }
+        }
     }
 }

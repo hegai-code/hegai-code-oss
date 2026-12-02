@@ -83,6 +83,15 @@ struct SettingsTabsView: View {
                     Divider().padding(.leading, Theme.s4)
                     UsageLimitsView(compact: true).padding(.horizontal, Theme.s4)
                 }.settingsCard()
+                group("Люди и события") {
+                    NavigationLink { TeamView() } label: {
+                        SettingsNavigationRow("Команда", icon: "person.2")
+                    }.accessibilityIdentifier("settings.team")
+                    Divider().padding(.leading, Theme.s4)
+                    NavigationLink { NotificationCenterView() } label: {
+                        SettingsNavigationRow("Входящие", icon: "tray")
+                    }.accessibilityIdentifier("settings.inbox")
+                }
                 group("Приложение") {
                     page(.appearance, icon: "circle.lefthalf.filled")
                     Divider().padding(.leading, Theme.s4)

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { DialogView, dialogKeyAction } from '../src/dialogs.js';
@@ -37,3 +38,14 @@ test('Esc cancels (confirm -> false / text -> null), Enter submits, Enter on a b
   assert.equal(dialogKeyAction('Enter', { composing: true }), null);
   assert.equal(dialogKeyAction('a', {}), null);
 });
+
+test('a danger confirm is focused on Отмена (autoFocus-free: focus is set in an effect), so Enter cannot delete', () => {
+  const src = require_src();
+  assert.match(src, /spec\.danger\) cancelRef\.current\?\.focus\(\)/);
+  // …and the ref really sits on the Отмена button.
+  assert.match(src, /<button ref=\{cancelRef\}.*>Отмена<\/button>/);
+});
+
+function require_src(): string {
+  return readFileSync(new URL('../src/dialogs.tsx', import.meta.url), 'utf8');
+}

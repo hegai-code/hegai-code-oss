@@ -4,6 +4,7 @@ import { googleStartHref } from './lib.js';
 import { storageSet } from './storage.js';
 import { TelegramSignInButton, useUnacknowledgedTelegramSignIn } from './components/TelegramSignIn.js';
 import { SignInChoice } from './SignInScreen.js';
+import { usePublicConfig } from './publicConfig.js';
 
 /**
  * `/link` — the page a machine sends a person to.
@@ -46,6 +47,7 @@ function pretty(code: string): string {
 const OS_LABEL: Record<string, string> = { mac: 'macOS', windows: 'Windows', linux: 'Linux' };
 
 export function LinkPage() {
+  const brand = usePublicConfig()?.brandName ?? 'Hegai Code';
   const [code, setCode] = useState(codeFromUrl);
   const [input, setInput] = useState(() => pretty(codeFromUrl()));
   const [state, setState] = useState<'idle' | 'loading' | 'anon' | 'inactive' | 'notfound' | 'ready' | 'approving' | 'approved' | 'denied' | 'error'>('idle');
@@ -134,7 +136,7 @@ export function LinkPage() {
   return (
     <main className="install-page link-page">
       <section className="install-section">
-        <span className="eyebrow eyebrow--mark">Hegai Code · подключение</span>
+        <span className="eyebrow eyebrow--mark">{brand} · подключение</span>
         <h1>Подключить компьютер</h1>
 
         {(state === 'idle' || state === 'notfound') && (
@@ -177,7 +179,7 @@ export function LinkPage() {
           </>
         )}
 
-        {state === 'inactive' && <p>Доступ к Hegai Code ещё не открыт для вашего аккаунта — подключать машины пока нельзя.</p>}
+        {state === 'inactive' && <p>Доступ к {brand} ещё не открыт для вашего аккаунта — подключать машины пока нельзя.</p>}
 
         {(state === 'ready' || state === 'approving') && info && (
           <div className="link-card">
@@ -190,7 +192,7 @@ export function LinkPage() {
             </dl>
             <p className="team-help">
               Подключайте только машину, которую сами только что настраивали: она станет вашей — с терминалом, файлами и
-              сессиями, а сервер Hegai Code сможет выполнять на ней команды от имени её пользователя. Если вы не
+              сессиями, а сервер {brand} сможет выполнять на ней команды от имени её пользователя. Если вы не
               запускали установку на такой машине, нажмите «Не моя».
             </p>
             {error && <p className="attn-text">{error}</p>}

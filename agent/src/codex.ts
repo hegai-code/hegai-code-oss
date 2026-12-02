@@ -971,7 +971,17 @@ export async function deleteCodexSession(
   // Same resolver as every read: confined, only the chosen home's copies go.
   const resolved = await resolveRollout(sessionId, knownCwd);
   const targets = resolved?.hits ?? [];
-  if (targets.length === 0) throw new Error(`no Codex rollout found for session ${sessionId}`);
+  if (targets.length === 0) {
+    // A copy that exists but is not this session's to delete (another unit
+    // home, a legacy-only cwd) is a refusal, never «already gone».
+    const anyCopy = (await listRollouts()).some((f) => codexUuidFromFilename(f.filePath) === sessionId);
+    if (anyCopy) throw new Error(`no Codex rollout of session ${sessionId} in this session's home`);
+    // Nothing left anywhere: already deleted (a retry after a lost answer, or
+    // a session the hub still lists). Same as `deleteClaudeSession` — the goal
+    // state holds, so the hub may tombstone it; an error here left it listed
+    // and undeletable («no Codex rollout found», 01.12.2026).
+    return { removed: 0 };
+  }
   // Confined: the checks below verify a path and the rename then re-resolves it,
   // which a writer in the SAME unit home could race (swap a date dir for a
   // symlink). So deletion is allowed only while that unit has no live run: every

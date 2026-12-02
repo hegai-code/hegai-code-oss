@@ -69,9 +69,23 @@ struct StartActiveSessions: View {
                         }
                     }
                     if sessions.attention.isEmpty && sessions.working.isEmpty && sessions.completed.isEmpty {
-                        Text(client.status == .open || client.fleetIsCached ? "Здесь появятся ваши задачи и результаты" : "Подключаемся к вашим задачам…")
-                            .font(SettingsStyle.body).foregroundStyle(Theme.textMuted)
+                        let known = client.status == .open || client.fleetIsCached
+                        if known, client.machines.isEmpty {
+                            VStack(spacing: Theme.s3) {
+                                Text("Подключите компьютер, чтобы начать")
+                                    .font(SettingsStyle.body).foregroundStyle(Theme.textMuted)
+                                Button { router.openSettings(.hardware); Haptics.light() } label: {
+                                    Text("Подключить компьютер").font(.system(.subheadline, weight: .semibold))
+                                        .frame(minHeight: Theme.tapTarget)
+                                }
+                                .accessibilityIdentifier("start.connectMachine")
+                            }
                             .frame(maxWidth: .infinity).padding(.vertical, Theme.s6)
+                        } else {
+                            Text(known ? "Здесь появятся ваши задачи и результаты" : "Подключаемся к вашим задачам…")
+                                .font(SettingsStyle.body).foregroundStyle(Theme.textMuted)
+                                .frame(maxWidth: .infinity).padding(.vertical, Theme.s6)
+                        }
                     }
                 }
                 .padding(.horizontal, Theme.s6).padding(.vertical, Theme.s3)

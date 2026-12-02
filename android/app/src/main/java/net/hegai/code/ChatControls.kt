@@ -146,6 +146,15 @@ private fun decodeImage(data: String) = runCatching {
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable fun EnhancedComposer(state: HubState, engine: HubEngine, model: HubViewModel?) {
+    // The hub refuses to open an archived session: a composer would promise a continuation that cannot happen.
+    if (state.session?.archived == true) {
+        Text(ARCHIVED_NOTE, Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        return
+    }
+    EnhancedComposerBody(state, engine, model)
+}
+
+@Composable private fun EnhancedComposerBody(state: HubState, engine: HubEngine, model: HubViewModel?) {
     val context = LocalContext.current
     val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
     val scope = rememberCoroutineScope()

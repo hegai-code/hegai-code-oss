@@ -66,7 +66,12 @@ struct CCRemoteApp: App {
                     onLaunch()
                     pathWatcher.start { satisfied in client.networkPathChanged(satisfied: satisfied) }
                 }
-                .onChange(of: client.viewer) { _, _ in selectPreferredWorkspace() }
+                .onChange(of: client.viewer) { _, viewer in
+                    // The first snapshot names the account of the active profile
+                    // (and folds a duplicate sign-in into the older profile).
+                    if let viewer { settings.bindViewer(viewer) }
+                    selectPreferredWorkspace()
+                }
                 .onChange(of: client.outbox.isEmpty && client.pending.isEmpty && !client.busy && client.turnProgress == nil) { _, ready in
                     if ready { selectPreferredWorkspace() }
                 }
@@ -130,11 +135,21 @@ struct CCRemoteApp: App {
         // вошёл человек или нет. Тот же хаб, что сейчас, — тихо ничего.
         // (`ccremote://auth` — колбэк входа, его ловит сама сессия входа.)
         if url.scheme == "ccremote", url.host == "connect" {
+            guard let target = HubLink.parseTarget(url.absoluteString) else { return }
+            if let secret = target.pair {
+                // Вход по QR (docs/PHONE-PAIRING.md): не вошёл — спросить и начать;
+                // вошёл — сервер ДОБАВИТСЯ к списку (тот же хаб и тот же человек
+                // сольются в один профиль, другой аккаунт или хаб — новая строка).
+                guard router.pendingPairing == nil else { return }
+                let otherHub = settings.isConfigured && !HegaiAuth.sameHub(settings.hubURL, target.hub)
+                router.pendingPairing = .link(hub: target.hub, secret: secret,
+                                              alongside: otherHub ? HubSwitchPlan.label(settings.hubURL) : nil)
+                return
+            }
             // A proposal already on screen is not replaced: the alert keeps the
             // host it showed, and «Подключиться» must switch to THAT one.
-            if let hub = HubLink.parse(url.absoluteString), !HegaiAuth.sameHub(settings.hubURL, hub),
-               router.pendingHubLink == nil {
-                router.pendingHubLink = hub
+            if !HegaiAuth.sameHub(settings.hubURL, target.hub), router.pendingHubLink == nil {
+                router.pendingHubLink = target.hub
             }
             return
         }
@@ -152,6 +167,8 @@ struct CCRemoteApp: App {
     }
 
     private func onLaunch() {
+        // Скачанные по ссылкам файлы прошлого запуска (падение, выгрузка из памяти) не копятся.
+        FileLinks.purgeDownloads()
         // До первой панели: снимает стеклянную КАПСУЛУ с кнопки «назад» (iOS 26
         // кладёт в неё каждый элемент панели) и ставит на полосу свои токены.
         NavigationChrome.apply()

@@ -157,4 +157,55 @@ final class ProjectAdminTests: XCTestCase {
         XCTAssertFalse(ProjectAdmin.canDeleteSession(machine: member, session: none, viewerId: "me"))
         XCTAssertFalse(ProjectAdmin.canDeleteSession(machine: nil, session: own, viewerId: "me"))
     }
+
+    // MARK: причины недоступности (UI-аудит волны 0)
+
+    func testBlockReasonsNameTheCause() throws {
+        let owner = try machine(canControl: true)
+        let member = try machine(canControl: false)
+        var offline = try machine(canControl: true)
+        offline.online = false
+
+        XCTAssertNil(ProjectAdmin.newProjectBlockReason(machine: owner))
+        XCTAssertEqual(ProjectAdmin.newProjectBlockReason(machine: offline), "Машина не в сети")
+        XCTAssertEqual(ProjectAdmin.newProjectBlockReason(machine: member), "Нет прав на эту машину")
+        XCTAssertEqual(ProjectAdmin.newProjectBlockReason(machine: nil), "Машина не в сети")
+
+        XCTAssertNil(ProjectAdmin.removeBlockReason(machine: owner, origin: .root, busy: false))
+        XCTAssertEqual(ProjectAdmin.removeBlockReason(machine: owner, origin: .root, busy: true), "В проекте идёт сессия")
+        XCTAssertEqual(ProjectAdmin.removeBlockReason(machine: member, origin: .root, busy: false), "Нет прав на эту машину")
+        XCTAssertEqual(ProjectAdmin.removeBlockReason(machine: offline, origin: .root, busy: false), "Машина не в сети")
+        XCTAssertNotNil(ProjectAdmin.removeBlockReason(machine: owner, origin: .adopted, busy: false))
+        // Причина есть ровно тогда, когда `canRemoveProject` говорит «нельзя».
+        for busy in [false, true] {
+            XCTAssertEqual(ProjectAdmin.removeBlockReason(machine: owner, origin: .root, busy: busy) == nil,
+                           ProjectAdmin.canRemoveProject(machine: owner, origin: .root, busy: busy))
+        }
+    }
+
+    func testStartBlockReason() throws {
+        let owner = try machine(canControl: true)
+        let member = try machine(canControl: false)
+        var offline = try machine(canControl: true)
+        offline.online = false
+        XCTAssertNil(ProjectAdmin.startBlockReason(hasTarget: true, machine: owner))
+        XCTAssertNotNil(ProjectAdmin.startBlockReason(hasTarget: false, machine: owner))
+        XCTAssertNotNil(ProjectAdmin.startBlockReason(hasTarget: true, machine: offline))
+        XCTAssertNotNil(ProjectAdmin.startBlockReason(hasTarget: true, machine: member))
+        XCTAssertNotNil(ProjectAdmin.startBlockReason(hasTarget: false, machine: nil))
+    }
+
+    func testGitUrlMustBeHttpsOrEmpty() {
+        XCTAssertNil(ProjectAdmin.gitUrlProblem(""))
+        XCTAssertNil(ProjectAdmin.gitUrlProblem("  "))
+        XCTAssertNil(ProjectAdmin.gitUrlProblem("https://github.com/a/b.git"))
+        XCTAssertNotNil(ProjectAdmin.gitUrlProblem("git@github.com:a/b.git"))
+        XCTAssertNotNil(ProjectAdmin.gitUrlProblem("http://example.com/a.git"))
+        XCTAssertNotNil(ProjectAdmin.gitUrlProblem("https://a b"))
+    }
+
+    func testConnectCommandsTrimTrailingSlash() {
+        XCTAssertEqual(ConnectMachineCommands.unix(origin: "https://code.acme.test/"), "curl -fsSL https://code.acme.test/go | bash")
+        XCTAssertEqual(ConnectMachineCommands.windows(origin: "https://code.acme.test"), "irm https://code.acme.test/go.ps1 | iex")
+    }
 }

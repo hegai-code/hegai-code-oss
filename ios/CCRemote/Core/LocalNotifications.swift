@@ -66,7 +66,23 @@ final class LocalNotifications: NSObject, UNUserNotificationCenterDelegate {
     /// Hub and token for a background launch, where no `AppSettings` exists yet:
     /// the same two stores it reads (UserDefaults + Keychain).
     static func storedHub() -> String {
-        UserDefaults.standard.string(forKey: "hubURL") ?? AppSettings.defaultHubURL
+        // The ACTIVE profile's hub; the plain key is only what a phone without profiles kept.
+        ProfileStore.persisted(in: UserDefaults.standard)?.active?.hub
+            ?? UserDefaults.standard.string(forKey: "hubURL") ?? AppSettings.defaultHubURL
+    }
+
+    /// Where a notification action may be answered (see `PushActionRoute`). The action token
+    /// of a push belongs to the hub that sent it; the app may point at another hub by now.
+    /// `.openApp` = cannot tell which one: the action is not sent anywhere.
+    nonisolated static func route(for notification: UNNotification, defaults: UserDefaults = .standard) -> PushActionRoute {
+        let store = ProfileStore.persisted(in: defaults)
+        return PushActionRoute.decide(
+            payloadHub: notification.request.content.userInfo["hub"] as? String,
+            deliveredAt: notification.date,
+            knownHubs: store?.profiles.map(\.hub) ?? [],
+            activeHub: store?.active?.hub,
+            activeSince: ProfilePushState.activeSince(defaults),
+            unregisterOwed: !ProfilePushState.owedHubs(defaults).isEmpty)
     }
 
     func setAppActive(_ active: Bool) { appActive = active }
@@ -128,18 +144,29 @@ final class LocalNotifications: NSObject, UNUserNotificationCenterDelegate {
         let info = content.userInfo
         let category = content.categoryIdentifier
         let text = (response as? UNTextInputNotificationResponse)?.userText
-        // A private machine's push never answers from the banner: the answer would have to
-        // leave unsealed. Open the app instead (docs/E2EE.md).
+        // An action (not a plain tap) is answered only at the hub that sent the push. A push
+        // that arrived from a hub the app has since left - or that cannot say which hub it
+        // is - is not answered anywhere: the app opens instead. Its action token is that
+        // hub's credential and never goes to another one.
+        var actionHub: String?
         if response.actionIdentifier != UNNotificationDefaultActionIdentifier,
-           response.actionIdentifier != UNNotificationDismissActionIdentifier,
-           !E2eeKeyRing.shared.pushActionAllowed(userInfo: info) {
-            postOpenApp(info: info)
-            return
+           response.actionIdentifier != UNNotificationDismissActionIdentifier {
+            // The private-machine keys and the live socket are the ACTIVE profile's, so a push of
+            // another profile's hub cannot be sealed or answered from here either.
+            // A private machine's push never answers from the banner: the answer would have to
+            // leave unsealed. Open the app instead (docs/E2EE.md).
+            guard case .send(let hub) = Self.route(for: response.notification),
+                  HegaiAuth.sameHub(hub, Self.storedHub()),
+                  E2eeKeyRing.shared.pushActionAllowed(userInfo: info) else {
+                postOpenApp(info: info)
+                return
+            }
+            actionHub = hub
         }
         // A push with an action token answers over HTTPS from any surface.
         if let body = PushActionMapper.tokenBody(category: category, actionId: response.actionIdentifier,
                                                  userInfo: info, text: text) {
-            await submitAction(body, info: info)
+            await submitAction(body, info: info, hub: actionHub ?? Self.storedHub())
             return
         }
         switch response.actionIdentifier {
@@ -173,11 +200,11 @@ final class LocalNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     /// `POST /api/push-action` under a background assertion; a failure becomes a
     /// local notification, because the user already walked away from the banner.
-    private func submitAction(_ body: PushActionBody, info: [AnyHashable: Any]) async {
+    private func submitAction(_ body: PushActionBody, info: [AnyHashable: Any], hub: String) async {
         let grace = UIKitBackgroundGrace()
         let held = grace.begin("push-action")
         defer { if let held { grace.end(held) } }
-        guard let base = HegaiAuth.apiBase(hubURL: Self.storedHub()) else {
+        guard let base = HegaiAuth.apiBase(hubURL: hub) else {
             postFailure("нет адреса хаба", info: info); return
         }
         let result = await PushActionClient(base: base).send(body)

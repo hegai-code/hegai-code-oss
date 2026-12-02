@@ -10,15 +10,61 @@ import CCRemoteKit
 /// показывает ничего), тогда как ошибка, о которой сказал хаб, — красный тост.
 struct HubStatusOverlay: View {
     @Environment(CentralClient.self) private var client
+    @Environment(AppSettings.self) private var settings
 
     var body: some View {
         ZStack(alignment: .top) {
-            if let err = client.lastError {
+            // Сервер отказал во входе (401/403 на рукопожатии): «Соединение…» тут
+            // никогда не кончится, поэтому говорим прямо и даём выход.
+            if settings.isConfigured, client.authRejected {
+                AuthRefusedBanner()
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            } else if let err = client.lastError {
                 ErrorToast(message: err.message)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .animation(Theme.ease, value: client.lastError)
+        .animation(Theme.ease, value: client.authRejected)
+    }
+}
+
+/// «Не получается войти на сервер …»: «Повторить» пробует тот же вход ещё раз,
+/// «Войти заново» — тот же путь, что «Выйти» в Настройках (экран входа).
+/// Сам из аккаунта не выкидывает: отказ может быть временным.
+struct AuthRefusedBanner: View {
+    @Environment(CentralClient.self) private var client
+    @Environment(AppSettings.self) private var settings
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.s2) {
+            HStack(alignment: .top, spacing: Theme.s2) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 13))  // бокс глифа
+                    .foregroundStyle(Theme.orangeText)
+                Text("Не получается войти на сервер \(HubSwitchPlan.label(settings.hubURL))")
+                    .font(SettingsStyle.body).foregroundStyle(Theme.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: Theme.s2) {
+                ActionButton("Повторить", kind: .quiet) { client.retryConnection() }
+                    .accessibilityIdentifier("authRefused.retry")
+                ActionButton("Войти заново") { signInAgain() }
+                    .accessibilityIdentifier("authRefused.signIn")
+            }
+        }
+        .padding(Theme.s3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.radiusMd, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.radiusMd, style: .continuous).stroke(Theme.orange.opacity(0.4)))
+        .padding(.horizontal, Theme.s4)
+        .accessibilityIdentifier("authRefused.banner")
+    }
+
+    /// Хаб отказал сессии: забываем только мёртвый токен. Сервер, избранное, колонки,
+    /// проекты и черновики остаются: войдя снова, человек находит всё на месте.
+    private func signInAgain() {
+        Task { await ProfileSwitcher.expireActive(settings: settings, client: client) }
     }
 }
 

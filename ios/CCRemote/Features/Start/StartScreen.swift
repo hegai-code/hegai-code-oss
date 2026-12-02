@@ -71,6 +71,7 @@ struct StartScreen: View {
     @State private var showNewProject = false
     @State private var pendingNewProject = false
     @State private var newProjectName = ""
+    @State private var newProjectGitUrl = ""
     @State private var newProjectBusy = false
     @State private var newProjectError: String?
     /// «Удалить с машины»: проект, о котором спрашиваем, и итог для листа поиска.
@@ -82,7 +83,8 @@ struct StartScreen: View {
     /// агента, поэтому она живёт отдельной строкой и подмешивается в полку.
     @State private var custom: ProjectTarget?
 
-    private static let projectKeyDefault = "cc-project"
+    /// Per server profile: the project picked on one server means nothing on another.
+    private static var projectKeyDefault: String { ProfileNamespace.current("cc-project") }
 
     // MARK: - Производные
 
@@ -285,7 +287,10 @@ struct StartScreen: View {
             bareToolbarItem { DrawerButton() }
             // «Подключаюсь…» в строке навбара, пока идёт.
             bareToolbarItem(placement: .principal) { HubTitleStatus() }
-            bareToolbarItem(placement: .topBarTrailing) { WorkspaceSwitcher() }
+            bareToolbarItem(placement: .topBarTrailing) {
+                // The server switcher exists only with two or more server profiles.
+                HStack(spacing: Theme.s1) { ServerSwitcher(); WorkspaceSwitcher() }
+            }
         }
         .onChange(of: router.newChatTarget, initial: true) { _, target in
             if let target { machineChoice = target.machineId; setProjectKey(target.id) }
@@ -369,6 +374,13 @@ struct StartScreen: View {
                     .padding(.horizontal, Theme.s3)
                     .accessibilityIdentifier("start.runtimeHint")
             }
+            if let reason = sendBlockReason {
+                Text(reason)
+                    .font(.ui(Theme.sizeMeta)).foregroundStyle(Theme.textMuted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, Theme.s3)
+                    .accessibilityIdentifier("start.sendReason")
+            }
             if category != nil { categoryChips.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, Theme.s3) }
 
             ComposerView(isActive: true,
@@ -382,7 +394,8 @@ struct StartScreen: View {
                          showsRunControls: false, overlaysTranscript: false,
                          migratesDraftFrom: target.map { "new::server::\($0.machineId)" },
                          polishContext: { [label = target?.label] raw in PolishRequest(text: raw, project: label) },
-                         privateMachine: privateTarget) {
+                         privateMachine: privateTarget,
+                         sendBlocked: sendBlockReason != nil) {
                 if !selectedMachineId.isEmpty {
                     StartRunPicker(machineId: selectedMachineId, isCodex: engine == "codex",
                                    agent: agentChoice, showsOpenCode: hasGoRows || openCodeWaiting,
@@ -437,8 +450,16 @@ struct StartScreen: View {
                     .accessibilityValue(m.machine.machineId == selectedMachineId ? "Выбран" : "")
                 }
                 if client.machines.allSatisfy({ !$0.canStartHere }) {
-                    Text("Подключи сервер в настройках.").font(SettingsStyle.body).foregroundStyle(Theme.textMuted)
-                        .listRowBackground(Theme.settingsGroup)
+                    Button {
+                        showServers = false
+                        router.openSettings(.hardware)
+                        Haptics.light()
+                    } label: {
+                        Label("Подключите компьютер в настройках", systemImage: "desktopcomputer")
+                            .font(SettingsStyle.body).frame(minHeight: Theme.tapTarget)
+                    }
+                    .listRowBackground(Theme.settingsGroup)
+                    .accessibilityIdentifier("start.server.connect")
                 }
             }
             .scrollContentBackground(.hidden).background(Theme.settingsBackground)
@@ -556,12 +577,17 @@ struct StartScreen: View {
                         .listRowBackground(Theme.settingsGroup)
                         .accessibilityIdentifier("start.findNote")
                 }
-                if machine?.online == true, machine?.canControl == true {
+                let newProjectReason = ProjectAdmin.newProjectBlockReason(machine: machine)
+                VStack(alignment: .leading, spacing: 2) {
                     Button { showFind = false; pendingNewProject = true } label: {
                         Label("Новый проект", systemImage: "plus.square")
-                    }.listRowBackground(Theme.settingsGroup)
+                    }.disabled(newProjectReason != nil)
                         .accessibilityIdentifier("start.newProject")
-                }
+                    if let newProjectReason {
+                        Text(newProjectReason).font(.ui(Theme.sizeMicro)).foregroundStyle(Theme.textMuted)
+                            .accessibilityIdentifier("start.newProject.reason")
+                    }
+                }.listRowBackground(Theme.settingsGroup)
                 if !memberRoots.isEmpty {
                     Button { showFind = false; pendingNewFolder = true } label: {
                         Label("Новая папка", systemImage: "folder.badge.plus")
@@ -702,12 +728,12 @@ struct StartScreen: View {
 
     // MARK: - Новый проект и удаление проекта (как в вебе)
 
-    private func canRemove(_ p: ProjectTarget) -> Bool {
-        let m = client.machines.first { $0.machine.machineId == p.machineId }
-        return ProjectAdmin.canRemoveProject(
-            machine: m, origin: p.origin,
-            busy: p.live > 0 || ProjectAdmin.cwdIsBusy(machine: m, cwd: p.cwd, label: p.label, runs: client.activeRuns))
+    private func removeReason(_ p: ProjectTarget) -> String? {
+        ProjectRemoval.blockReason(client: client, machineId: p.machineId, cwd: p.cwd, label: p.label,
+                                   live: p.live, origin: p.origin)
     }
+
+    private func canRemove(_ p: ProjectTarget) -> Bool { removeReason(p) == nil }
 
     /// «Удалить с машины»: агент переносит папку в `~/.cc-remote/trash` и
     /// отказывает, пока в ней идёт сессия.
@@ -719,6 +745,10 @@ struct StartScreen: View {
             let r = try await client.removeProject(machineId: p.machineId, cwd: p.cwd)
             if projectKey == p.id { projectKey = ""; UserDefaults.standard.removeObject(forKey: Self.projectKeyDefault) }
             if custom?.id == p.id { custom = nil }
+            // A pending «new chat in this folder» must not outlive the folder.
+            if let pending = router.newChatTarget, pending.isWithin(machineId: p.machineId, root: p.cwd) {
+                router.newChatTarget = nil
+            }
             projectByMachine = projectByMachine.filter { $0.value != p.id }
             owned.forget(machineId: p.machineId, cwd: p.cwd)
             await owned.refresh(client: client, force: true)
@@ -732,7 +762,8 @@ struct StartScreen: View {
 
     private var newProjectSheet: some View {
         let name = newProjectName
-        let valid = ProjectAdmin.nameIsValid(name)
+        let gitProblem = ProjectAdmin.gitUrlProblem(newProjectGitUrl)
+        let valid = ProjectAdmin.nameIsValid(name) && gitProblem == nil
         return NavigationStack {
             Form {
                 Section {
@@ -754,6 +785,22 @@ struct StartScreen: View {
                         Text("Папка создастся в корне проектов машины: git init, README и первый коммит.")
                     }
                 }.listRowBackground(Theme.settingsGroup)
+                Section {
+                    TextField("https://github.com/…", text: $newProjectGitUrl)
+                        .font(.mono(Theme.sizeSmall))
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .accessibilityIdentifier("start.newProject.gitUrl")
+                } header: {
+                    Text("Git-адрес (необязательно)")
+                } footer: {
+                    if let gitProblem {
+                        Text(gitProblem).foregroundStyle(Theme.red)
+                    } else {
+                        Text("Только публичный репозиторий по https. Приватный так не склонировать: создайте пустой проект и попросите агента склонировать его в сессии.")
+                    }
+                }.listRowBackground(Theme.settingsGroup)
+                .disabled(newProjectBusy)
             }
             .scrollContentBackground(.hidden)
             .background(Theme.settingsBackground)
@@ -765,7 +812,7 @@ struct StartScreen: View {
                 newProjectError = nil
             }
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) { Button("Отмена") { showNewProject = false } }
+                ToolbarItem(placement: .topBarLeading) { Button("Отмена") { showNewProject = false }.disabled(newProjectBusy) }
                 ToolbarItem(placement: .topBarTrailing) {
                     if newProjectBusy {
                         ProgressView()
@@ -782,8 +829,9 @@ struct StartScreen: View {
     }
 
     private func presentNewProject() {
-        guard machine?.canControl == true else { return }
+        guard ProjectAdmin.newProjectBlockReason(machine: machine) == nil else { return }
         newProjectName = ""
+        newProjectGitUrl = ""
         newProjectError = nil
         newProjectBusy = false
         showNewProject = true
@@ -792,11 +840,13 @@ struct StartScreen: View {
     private func createProject() async {
         let name = newProjectName
         let machineId = selectedMachineId
-        guard !newProjectBusy, ProjectAdmin.nameIsValid(name), !machineId.isEmpty else { return }
+        let gitUrl = newProjectGitUrl
+        guard !newProjectBusy, ProjectAdmin.nameIsValid(name), ProjectAdmin.gitUrlProblem(gitUrl) == nil,
+              !machineId.isEmpty else { return }
         newProjectBusy = true
         defer { newProjectBusy = false }
         do {
-            let r = try await client.createProject(machineId: machineId, name: name)
+            let r = try await client.createProject(machineId: machineId, name: name, gitUrl: gitUrl)
             let machineName = client.machines.first { $0.machine.machineId == machineId }?.machine.name ?? machineId
             let t = ProjectTarget(machineId: machineId, machineName: machineName, cwd: r.cwd,
                                   label: r.label, lastModified: Date().timeIntervalSince1970 * 1000,
@@ -917,6 +967,13 @@ struct StartScreen: View {
     /// человеку нечего повторить.
     /// The machine this screen would start on is private (or its key is held here).
     private var privateTarget: Bool { !selectedMachineId.isEmpty && client.isPrivateMachine(selectedMachineId) }
+
+    /// Почему «Отправить» не сработает (M09): без проекта или при офлайн-машине.
+    /// Пока сокет ещё не открылся, ничего не говорим — это «подключаемся», а не отказ.
+    private var sendBlockReason: String? {
+        guard client.status == .open || !client.machines.isEmpty else { return nil }
+        return ProjectAdmin.startBlockReason(hasTarget: target != nil, machine: machine)
+    }
 
     private func start(_ text: String, _ images: [ImageAttachment]) -> Bool {
         guard let t = target, machine?.online == true, machine?.canStartHere == true else { return false }

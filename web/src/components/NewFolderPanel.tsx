@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { CentralState } from '../useCentral.js';
 import { X } from '../icons.js';
 import { NO_HUB, RPC_TIMEOUT } from '../useCentral.js';
+import { errorText } from '../errorText.js';
 
 /** The hub's rule for a member's folder (`single_folder_name` in rpc.rs):
  *  one name, no separators, nothing hidden, no drive colon, up to 64. */
@@ -34,11 +35,11 @@ export function shareRootFor(cwd: string, roots: string[]): string | undefined {
 
 function describeMkdirError(message: string): string {
   if (message === NO_HUB || message === RPC_TIMEOUT || /not connected|rpc timeout/i.test(message)) {
-    return 'Машина не ответила — подключение потерялось. Попробуй ещё раз.';
+    return 'Машина не ответила — подключение потерялось. Попробуйте ещё раз.';
   }
   if (/Папка с таким именем уже есть|already exists|EEXIST/i.test(message)) return 'Папка с таким именем уже есть.';
   if (/Read-only workspace/i.test(message)) return 'Здесь нельзя создавать папки — только внутри общей папки.';
-  return message;
+  return errorText(message);
 }
 
 /**

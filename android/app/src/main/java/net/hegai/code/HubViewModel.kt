@@ -20,15 +20,28 @@ import net.hegai.code.core.Target
 import net.hegai.code.core.Connection
 import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 class HubViewModel(application: Application, private val saved: SavedStateHandle) : AndroidViewModel(application) {
-    /** Chosen hub origin (`https://host[:port]`), see [HubConfig]; every hub URL below derives from it. */
-    private var hub = HubConfig.base(application)
+    /** The server profiles (docs/SERVER-PROFILES.md): hub + account each, a token per profile in the vault. */
+    private val profiles = ProfileStore.get(application)
+    private var book: ProfileBook = profiles.load()
+    private val _book = MutableStateFlow(book)
+    /** The list for Settings and the top bar. A profile whose session expired is still listed (see [hasSession]). */
+    val serverBook = _book.asStateFlow()
+    /** Set while «Добавить сервер» shows the sign-in screen over a signed-in phone: the profile to return to on «Отмена». */
+    private var addingFrom: String? = null
+    private val _addingServer = MutableStateFlow(false)
+    val addingServer = _addingServer.asStateFlow()
+    /** Hub origin (`https://host[:port]`) of the ACTIVE profile — or, signed out, the one the sign-in screen targets
+     *  (see [HubConfig]); every hub URL below derives from it. */
+    private var hub = book.active?.hub ?: HubConfig.base(application)
     private val _hubBase = MutableStateFlow(hub)
     val hubBase = _hubBase.asStateFlow()
-    /** The workspace session, bound to the hub that issued it ([HubSession]). */
-    private val vault = HubSession(application)
+    fun hasSession(profile: Profile): Boolean = profiles.token(profile) != null
+    /** The namespace of everything per-account: the active profile's id (a debug local hub has its own). */
+    private fun scopeId(): String = if (token == "dev-token") "dev" else book.activeId ?: "-"
     private val browserSignIn = BrowserSignIn(application)
     private var signingIn = false
     private var authEpoch = 0
@@ -37,14 +50,18 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
     private var googleLinkEpoch: Int? = null
     private val _telegram = MutableStateFlow<TelegramPhase?>(null)
     val telegram = _telegram.asStateFlow()
-    private val telegramMemoVault = SessionVault(application, "telegram-memo")
-    private val _telegramMemo = MutableStateFlow(runCatching { wireJson.parseToJsonElement(telegramMemoVault.read() ?: "null") as? JsonObject }.getOrNull())
+    private fun loadMemo(profileId: String?): JsonObject? = profileId?.let { id ->
+        runCatching { wireJson.parseToJsonElement(profiles.vault(id, "telegram-memo").read() ?: "null") as? JsonObject }.getOrNull()
+    }
+    private val _telegramMemo = MutableStateFlow(loadMemo(book.activeId))
     val telegramMemo = _telegramMemo.asStateFlow()
     private val _identityRevision = MutableStateFlow(0)
     val identityRevision = _identityRevision.asStateFlow()
-    fun forgetTelegramMemo() { telegramMemoVault.clear(); _telegramMemo.value = null }
+    private fun writeMemo(memo: JsonObject) { book.activeId?.let { profiles.vault(it, "telegram-memo").write(memo.toString()) }; _telegramMemo.value = memo }
+    fun forgetTelegramMemo() { book.activeId?.let { profiles.vault(it, "telegram-memo").clear() }; _telegramMemo.value = null }
 
-    private val lastIdentity = SessionVault(application, "last-account")
+    /** What the offline restore needs, per profile. */
+    private fun lastIdentity(): SessionVault? = book.activeId?.let { profiles.vault(it, "last-account") }
     private val pushOwner = SessionVault(application, "push-owner")
     private val pushToken = SessionVault(application, "push-token")
     /** Which machines are private, for a notification that must decide without the hub (PushNotifications.cachedPrivate). */
@@ -190,19 +207,18 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
     private var reconnect: Job? = null
     private var foreground = false
     private var failures = 0
-    private var token: String? = openStoredSession()
-    /** A stored session for another hub is never used: it is cleared and revoked where it was issued. */
-    private fun openStoredSession(): String? = when (val stored = vault.open(hub)) {
-        null -> null
-        is SessionBinding.Opened.Valid -> stored.token
-        is SessionBinding.Opened.Foreign -> {
+    private var token: String? = openActiveSession()
+    /** The active profile's session (bound to its own hub). A pre-profiles session issued by another hub is never
+     *  used: it is revoked where it was issued, then dropped. */
+    private fun openActiveSession(): String? {
+        profiles.foreignLegacy?.let { stored ->
             // Queue the revocation where it was issued BEFORE dropping the only copy; if queuing fails the sealed
             // session stays (it is never sent here) and the next start tries again. An unknown origin cannot be
             // revoked safely anywhere, so it is just dropped.
             val queued = stored.hub?.let { origin -> runCatching { queueRevoke(origin, stored.token) }.isSuccess } ?: true
-            if (queued) vault.clear()
-            null
+            if (queued) runCatching { profiles.finishForeignLegacy() }
         }
+        return book.active?.let(profiles::token)
     }
     private var endpoint = HubUrl.ui(hub)
     private var prefetchKey = ""
@@ -224,6 +240,9 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
     val state = _state.asStateFlow()
     private val _signedIn = MutableStateFlow(token != null)
     val signedIn = _signedIn.asStateFlow()
+    /** Several handshakes in a row failed for a reason other than a refused login (that one signs out by itself): the banner offers «Повторить» / «Войти заново». */
+    private val _connectTrouble = MutableStateFlow(false)
+    val connectTrouble = _connectTrouble.asStateFlow()
     private val _authError = MutableStateFlow<String?>(null)
     val authError = _authError.asStateFlow()
     private val consentVault = SessionVault(application, "ai-consent")
@@ -309,7 +328,26 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
     private var restoredOwner: String? = null
     private val archived = saved.get<HashMap<String, String>>("accountDrafts") ?: hashMapOf()
     /** Private machines (docs/E2EE.md): the key ring (Keystore-wrapped) and the pairing dialog's request. */
-    val e2ee = E2eeStore.get(application)
+    private var ring = E2eeStore.forProfile(application, book.activeId)
+    private var ringId: String? = book.activeId
+    private var ringJob: Job? = null
+    /** The active profile's ring (each profile has its own, docs/SERVER-PROFILES.md). */
+    val e2ee: E2eeStore get() = ring
+    private val _e2eeMachines = MutableStateFlow(ring.machines.value)
+    val e2eeMachines = _e2eeMachines.asStateFlow()
+    private val ringKeys = object : E2eeKeys {
+        override fun forKid(kid: String) = ring.keys.forKid(kid)
+        override fun latestFor(machineId: String) = ring.keys.latestFor(machineId)
+        override fun hasAny() = ring.keys.hasAny()
+    }
+    /** Points the key ring at the active profile (no-op when it is already there); the engine learns which machines are keyed. */
+    private fun bindRing() {
+        if (ringId == book.activeId && ringJob != null) return
+        ringId = book.activeId
+        ring = E2eeStore.forProfile(getApplication(), ringId)
+        ringJob?.cancel()
+        ringJob = viewModelScope.launch { ring.machines.collect { _e2eeMachines.value = it; engine.keysChanged(it) } }
+    }
     private val _pairRequest = MutableStateFlow<PairRequest?>(null)
     val pairRequest = _pairRequest.asStateFlow()
     fun requestPair(machineId: String?, machineName: String? = null) {
@@ -334,17 +372,16 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
         }
     }
     val engine = HubEngine(send = { socket?.send(it.toString()) == true }, changed = ::publish, checkpoint = ::persistNow, allowAI = ::requestAIDataConsent,
-        keys = e2ee.keys, needKey = { machineId -> requestPair(machineId) })
+        keys = ringKeys, needKey = { machineId -> requestPair(machineId) })
     init {
-        engine.keysChanged(e2ee.machines.value)
-        viewModelScope.launch { e2ee.machines.collect { engine.keysChanged(it) } }
+        bindRing()
         engine.defaultOptions = mapOf("claude" to defaultOptions("claude"), "codex" to defaultOptions("codex"))
         engine.codexModels = { machineId -> cachedModels(machineId, "codex") }
         val credential = token
         viewModelScope.launch {
             val stamp = generation
             if (credential != null) {
-                val identity = withContext(Dispatchers.IO) { runCatching { wireJson.parseToJsonElement(lastIdentity.read() ?: "{}").jsonObject }.getOrNull() }
+                val identity = withContext(Dispatchers.IO) { runCatching { wireJson.parseToJsonElement(lastIdentity()?.read() ?: "{}").jsonObject }.getOrNull() }
                 if (identity?.string("binding") == fingerprint(credential) && token == credential && engine.state.viewer == null && stamp == generation) {
                     val scope = identity.string("scope")
                     val viewer = identity["viewer"]?.let { runCatching { wireJson.decodeFromJsonElement<Viewer>(it) }.getOrNull() }
@@ -370,10 +407,13 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
         _state.value = next
         _aiConsented.value = next.viewer?.userId?.let { consents.string(fingerprint(it)) == "2026-09-26" } == true
         val viewer = next.viewer ?: return
-        val owner = viewer.userId + ":" + (viewer.workspace?.workspaceId ?: "personal")
+        identifyActive(viewer)
+        // Per profile: the same person on another server (or a second account) never shares a cache, drafts included.
+        val plainOwner = viewer.userId + ":" + (viewer.workspace?.workspaceId ?: "personal")
+        val owner = Namespace.scope(scopeId(), plainOwner)
         if (!next.activeAccess) {
             val old = cacheScope; cacheScope = null; conversations.clear(); dropPendingSave(); cacheEpoch++
-            _restoring.value = false; pushOwner.clear(); lastIdentity.clear(); pushRegistered = null
+            _restoring.value = false; pushOwner.clear(); lastIdentity()?.clear(); pushRegistered = null
             if (old != null) viewModelScope.launch(Dispatchers.IO) { cache.remove(old) }
             return
         }
@@ -381,8 +421,12 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
             prefetchJob?.cancel(); prefetchKey = ""; _prefetch.value = null
             cacheScope = owner; conversations.clear(); dropPendingSave(); _restoring.value = true
             val epoch = ++cacheEpoch
+            // The profile that inherited the pre-profiles storage falls back to the old unprefixed file until its first save.
+            val legacy = Namespace.legacyScope(book, scopeId(), plainOwner)
             viewModelScope.launch {
-                val stored = withContext(Dispatchers.IO) { cache.read(owner) }
+                val stored = withContext(Dispatchers.IO) {
+                    cache.read(owner) ?: legacy?.let { old -> cache.read(old) }
+                }
                 if (epoch != cacheEpoch || cacheScope != owner) return@launch
                 if (stored != null) {
                     conversations.putAll(stored.conversations)
@@ -405,7 +449,7 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
             val identityKey = "$owner:${credential?.let(::fingerprint)}"
             if (credential != null && identitySaved != identityKey) {
                 identitySaved = identityKey
-                lastIdentity.write(buildJsonObject { put("scope", owner); put("binding", fingerprint(credential)); put("viewer", wireJson.encodeToJsonElement(viewer)) }.toString())
+                lastIdentity()?.write(buildJsonObject { put("scope", owner); put("binding", fingerprint(credential)); put("viewer", wireJson.encodeToJsonElement(viewer)) }.toString())
             }
         }
         // Copying the transcript into the cache is the save's job, not every frame's; only leaving a
@@ -478,17 +522,24 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
             }
         }
     }
-    suspend fun request(type: String, body: JsonObject = buildJsonObject {}): JsonObject = suspendCancellableCoroutine { continuation ->
-        val id = engine.request(type, body) { result -> if (continuation.isActive) result.fold(continuation::resume, continuation::resumeWithException) }
+    suspend fun request(type: String, body: JsonObject = buildJsonObject {}, timeoutMs: Long = 30_000): JsonObject = suspendCancellableCoroutine { continuation ->
+        val id = engine.request(type, body, timeoutMs) { result -> if (continuation.isActive) result.fold(continuation::resume, continuation::resumeWithException) }
         continuation.invokeOnCancellation { viewModelScope.launch { id?.let(engine::cancelRequest) } }
     }
-    suspend fun rpc(machineId: String, method: String, params: JsonObject = buildJsonObject {}): JsonObject =
-        request("rpc_request", buildJsonObject { put("machineId", machineId); put("method", method); put("params", params) }).objectValue("result") ?: buildJsonObject {}
+    suspend fun rpc(machineId: String, method: String, params: JsonObject = buildJsonObject {}, timeoutMs: Long = 30_000): JsonObject =
+        request("rpc_request", buildJsonObject { put("machineId", machineId); put("method", method); put("params", params) }, timeoutMs).objectValue("result") ?: buildJsonObject {}
+    /** A project the person just made shows in the catalog at once (M05); the machine's own list is re-read right after. */
+    suspend fun projectCreated(machineId: String, cwd: String) {
+        _projectCatalog.value = _projectCatalog.value + (machineId to (_projectCatalog.value[machineId].orEmpty() + cwd).distinct())
+        refreshProjects(force = true)
+    }
     /** `session.delete` as the web sends it; throws the agent's refusal. A live session is stopped by the agent first. */
     suspend fun deleteSession(machineId: String, sessionId: String, cwd: String, source: String) {
         rpc(machineId, "session.delete", buildJsonObject { put("sessionId", sessionId); put("cwd", cwd); put("source", source) })
         engine.sessionDeleted(machineId, sessionId)
     }
+    /** A clone that timed out may still finish: look at the machine's list again after a while, and once more later. */
+    fun refreshProjectsLater() { viewModelScope.launch { listOf(30_000L, 60_000L).forEach { kotlinx.coroutines.delay(it); runCatching { refreshProjects(force = true) } } } }
     /** `projects.remove`: the folder moves to ~/.cc-remote/trash on the machine. */
     suspend fun removeProject(machineId: String, cwd: String) {
         rpc(machineId, "projects.remove", buildJsonObject { put("cwd", cwd) })
@@ -571,6 +622,20 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
     }
     /** Files an answer names (screenshots, .md): see FilePreviewStore. Keys carry the account scope. */
     val previews = FilePreviewStore(viewModelScope, rpc = { machineId, method, params -> rpc(machineId, method, params) })
+    /** Files an answer LINKS (pdf, zip…): progress, system hand-off; images and .md reuse `previews`. */
+    val fileOpener = FileOpener(application, viewModelScope, rpc = { machineId, method, params -> rpc(machineId, method, params) }, isPrivate = { id -> engine.state.sealedMachine(id) }, profile = ::scopeId)
+    init {
+        // A machine that turns private (or whose key this phone receives) takes its opened files off the disk with it.
+        viewModelScope.launch {
+            var sealed = emptySet<String>()
+            state.collect { st ->
+                val now = st.machines.map { it.machine.machineId }.filter(st::sealedMachine).toSet() + st.keyed
+                val added = now - sealed
+                sealed = now
+                if (added.isNotEmpty()) fileOpener.purgeMachines(added)
+            }
+        }
+    }
     fun previewScope(): String? = cacheScope
     private val imageCache = LinkedHashMap<String, ImageLoad>(32, 0.75f, true)
     private val imageLoads = mutableMapOf<String, Deferred<ImageLoad>>()
@@ -710,13 +775,114 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
     private val _proposedHub = MutableStateFlow<String?>(null)
     val proposedHub = _proposedHub.asStateFlow()
     fun proposeHub(text: String) {
-        val base = net.hegai.code.core.HubLink.parse(text) ?: return
+        val link = net.hegai.code.core.HubLink.parseLink(text) ?: return
+        val base = link.hub
+        // A pairing link is a request to sign in on that server, even when it is the current one.
+        link.pair?.let { secret -> if (_pairing.value == null) _pairLink.compareAndSet(null, PairLink(base, secret)); return }
         if (base == hub) return
         // A proposal already on screen (or being probed) stays: the dialog must
         // switch to the host it showed, not to whatever link came last.
         _proposedHub.compareAndSet(null, base)
     }
     fun dismissProposedHub() { _proposedHub.value = null }
+
+    // --- Phone sign-in by QR (docs/PHONE-PAIRING.md) ---
+    /** A pairing link (`ccremote://connect?…&pair=`) waiting for «Войти на сервер …?». The secret stays in memory only. */
+    data class PairLink(val hub: String, val secret: String)
+    private val _pairLink = MutableStateFlow<PairLink?>(null)
+    val pairLink = _pairLink.asStateFlow()
+    fun dismissPairLink() { _pairLink.value = null }
+
+    sealed interface PairingPhase {
+        val hub: String
+        data class Claiming(override val hub: String) : PairingPhase
+        data class Waiting(override val hub: String, val accountName: String, val emailMasked: String, val matchNumber: String, val expiresAtMs: Long) : PairingPhase
+        data class Failed(override val hub: String, val message: String) : PairingPhase
+    }
+    private val _pairing = MutableStateFlow<PairingPhase?>(null)
+    val pairing = _pairing.asStateFlow()
+    private var pairingJob: Job? = null
+
+    fun cancelPairing() { pairingJob?.cancel(); pairingJob = null; _pairing.value = null }
+
+    /** [secret] from a QR/link, or [code] typed with the server address: exactly one of them. */
+    fun startPairing(hubBase: String, secret: String?, code: String?) {
+        val target = HubUrl.normalize(hubBase) ?: run { _pairing.value = PairingPhase.Failed(hubBase, "Это не адрес сервера Hegai Code"); return }
+        val normalizedCode = if (secret == null) (code?.let(Pairing::normalizeCode) ?: run { _pairing.value = PairingPhase.Failed(target, Pairing.errorText("invalid_code")); return }) else null
+        if (signingIn) return
+        pairingJob?.cancel(); _pairLink.value = null
+        // Pairing wins over any other sign-in still open (browser, Telegram): their late
+        // answers must not overwrite — or be overwritten by — the paired session.
+        browserSignIn.clear(); authEpoch++; telegramStopped = true; _telegram.value = null; googleLinkEpoch = null
+        val stamp = authEpoch
+        _pairing.value = PairingPhase.Claiming(target)
+        val verifier = Pairing.newVerifier()
+        val client = http.newBuilder().readTimeout(15, TimeUnit.SECONDS).followRedirects(false).build()
+        pairingJob = viewModelScope.launch {
+            try {
+                val claim = withContext(Dispatchers.IO) {
+                    val body = Pairing.claimBody(secret, normalizedCode, Pairing.challenge(verifier), android.os.Build.MODEL.orEmpty().ifBlank { "Android" })
+                    client.newCall(Request.Builder().url(Pairing.claimUrl(target)).post(body.toString().toRequestBody("application/json".toMediaType())).build()).execute().use { response ->
+                        val raw = response.body?.string().orEmpty()
+                        if (!response.isSuccessful) throw PairingException(Pairing.errorOf(response.code, raw))
+                        Pairing.parseClaim(raw, System.currentTimeMillis()) ?: throw PairingException("Сервер ответил непонятно. Попробуйте ещё раз.")
+                    }
+                }
+                _pairing.value = PairingPhase.Waiting(target, claim.accountName, claim.emailMasked, claim.matchNumber, claim.expiresAtMs)
+                val issued = pollExchange(client, target, claim, verifier) ?: throw PairingException(Pairing.errorText("expired"))
+                val paired = issued.token
+                if (stamp != authEpoch) { abandonPairedToken(target, paired); _pairing.value = null; return@launch }
+                // The same account on the same server is on this phone already: pairing it again would only orphan a session.
+                // Unless that profile's session has expired: then the pairing re-signs it in (its data stays, it takes the new token).
+                if (issued.userId != null && book.find(target, issued.userId)?.let { profiles.token(it) != null } == true) {
+                    abandonPairedToken(target, paired)
+                    throw PairingException("Этот аккаунт уже подключён на этом телефоне. Переключиться на него можно в Настройках, в разделе «Мои серверы».")
+                }
+                // Same path as «Добавить сервер», then the same token path as any native sign-in: a profile is added.
+                // A token the hub already issued is never dropped silently: revoke it on the way out.
+                try {
+                    if (target != hub || token != null) switchHub(target)?.let { abandonPairedToken(target, paired); throw PairingException(it) }
+                } catch (e: CancellationException) { abandonPairedToken(target, paired); throw e }
+                _pairing.value = null
+                acceptSession(paired, issued.userId)
+            } catch (e: CancellationException) { throw e }
+            catch (e: PairingException) { _pairing.value = PairingPhase.Failed(target, e.message.orEmpty()) }
+            catch (_: Exception) { _pairing.value = PairingPhase.Failed(target, Pairing.errorText(null)) }
+        }
+    }
+    private class PairingException(message: String) : Exception(message)
+    private fun abandonPairedToken(base: String, credential: String) { runCatching { queueRevoke(base, credential) }; revokePending() }
+
+    /** Polls `exchange` every 2 s: the token, or null when the pairing's time is up. A hub error ends it with that text. */
+    private suspend fun pollExchange(client: OkHttpClient, base: String, claim: Pairing.Claim, verifier: String): Pairing.Exchange.Issued? {
+        var misses = 0
+        while (System.currentTimeMillis() < claim.expiresAtMs + 5_000) {
+            delay(2_000)
+            val outer = currentCoroutineContext()[Job]
+            val result = try {
+                // Not cancellable mid-call, and a token that arrives after «Отмена» is revoked right
+                // here: withContext would drop the value when it resumes a cancelled caller.
+                withContext(NonCancellable + Dispatchers.IO) {
+                    val body = Pairing.exchangeBody(claim.pairingId, verifier)
+                    val answer = client.newCall(Request.Builder().url(Pairing.exchangeUrl(base)).post(body.toString().toRequestBody("application/json".toMediaType())).build()).execute().use { response ->
+                        Pairing.parseExchange(response.code, response.body?.string().orEmpty())
+                    }
+                    if (answer is Pairing.Exchange.Issued && outer?.isActive == false) abandonPairedToken(base, answer.token)
+                    answer
+                }.also { misses = 0 }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { if (++misses >= 8) throw PairingException(Pairing.errorText(null)); continue }
+            when (result) {
+                Pairing.Exchange.Pending -> Unit
+                is Pairing.Exchange.Issued -> {
+                    if (!currentCoroutineContext().isActive) { abandonPairedToken(base, result.token); throw CancellationException("pairing cancelled") }
+                    return result
+                }
+                is Pairing.Exchange.Failed -> throw PairingException(result.message)
+            }
+        }
+        return null
+    }
     /** Asks the current hub which sign-in ways it offers; the login screen reads [publicConfig]. */
     fun refreshPublicConfig() {
         val asked = hub
@@ -835,8 +1001,8 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
                                 put("userId", result.string("userId")); put("telegram", result.string("telegram"))
                                 put("name", result.objectValue("account")?.string("displayName"))
                             }
-                            acceptSession(session)
-                            if (token == session) { telegramMemoVault.write(memo.toString()); _telegramMemo.value = memo }
+                            acceptSession(session, result.string("userId"))
+                            if (token == session) writeMemo(memo)
                             return@launch
                         }
                         "mfa" -> {
@@ -896,8 +1062,8 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
                 if (problem == null) {
                     if (phase.hub != hub) { revokeAbandoned(phase.session, phase.hub); _telegram.value = null; return@fold }
                     _telegram.value = null // or invalidateAuth() would revoke the session just verified
-                    acceptSession(phase.session)
-                    if (token == phase.session) { telegramMemoVault.write(phase.memo.toString()); _telegramMemo.value = phase.memo }
+                    acceptSession(phase.session, phase.memo.string("userId"))
+                    if (token == phase.session) writeMemo(phase.memo)
                 } else _telegram.value = phase.copy(busy = false, error = problem)
             }, { _telegram.value = phase.copy(busy = false, error = "Нет связи с сервером") })
         }
@@ -981,22 +1147,78 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
             finally { signingIn = false }
         }
     }
-    /** Called only after an HTTPS native authentication exchange. */
-    fun acceptSession(session: String?) {
+    /**
+     * Called only after an HTTPS native authentication exchange. The sign-in ADDS a profile (or, for an account that is
+     * already on this phone, replaces that profile's session) and activates it; whatever was active is left as it was.
+     * [userId] is known from a pairing or a Telegram answer; otherwise the first snapshot names the account ([identifyActive]).
+     */
+    fun acceptSession(session: String?, userId: String? = null) {
         if (session.isNullOrBlank() || session.length > 4096) return
-        try { vault.write(hub, session) }
-        catch (_: Exception) { _authError.value = "Не удалось сохранить вход в защищённое хранилище"; return }
-        invalidateAuth(); forgetTelegramMemo(); workspaceChecked = false
-        persistNow(engine.state); disconnect(); dropPendingSave(); cacheEpoch++; cacheScope = null; conversations.clear(); workspaceId = null
+        // The active profile of this hub without a live session (expired, or migrated and not yet identified) is signed in again, not duplicated.
+        val reusable = book.active?.takeIf { token != "dev-token" && it.hub == hub && profiles.token(it) == null }
+        val added = book.add(Profile(UUID.randomUUID().toString(), hub, userId, HubUrl.label(hub), System.currentTimeMillis()), reusable)
+        val profile = added.profile
+        val previous = if (added.replaced) profiles.token(profile) else null
+        try {
+            profiles.writeToken(profile, session)
+            val next = added.book.activate(profile.id)
+            profiles.save(next)
+            if (token != null) { unregisterPush(); detachActive() }
+            book = next
+            bindRing()
+        } catch (_: Exception) {
+            if (!added.replaced) runCatching { profiles.destroy(profile.id) }
+            _authError.value = "Не удалось сохранить вход в защищённое хранилище"; return
+        }
+        invalidateAuth(); workspaceChecked = false; workspaceId = null
+        // A second sign-in of the same account replaces its session: the old one is revoked where it was issued.
+        previous?.takeIf { it != session }?.let { runCatching { queueRevoke(hub, it) }; revokePending() }
+        runCatching { HubConfig.save(getApplication(), hub) }
+        _book.value = book; addingFrom = null; _addingServer.value = false
+        _telegramMemo.value = loadMemo(profile.id)
         token = session; endpoint = HubUrl.ui(hub); _signedIn.value = true
         engine.signOut(); failures = 0
         if (foreground) connect()
+    }
+    /** The first snapshot names the account: the profile gets its user and label, or is folded into the profile of that
+     *  account that is already here (same hub + same user = the same profile; it keeps its data and takes the new session). */
+    private fun identifyActive(viewer: Viewer) {
+        if (token == "dev-token") return
+        val profile = book.active ?: return
+        val label = viewer.email ?: viewer.fullName ?: viewer.telegram.orEmpty()
+        if (profile.userId == viewer.userId && (label.isBlank() || profile.label == label)) return
+        val result = book.identify(profile.id, viewer.userId, label) ?: return
+        val credential = token
+        result.dropped?.let { dropped ->
+            val droppedWasActive = dropped.id == profile.id
+            val keptOld = profiles.token(result.kept)
+            val droppedOld = profiles.token(dropped)
+            try { if (credential != null && credential != "dev-token") profiles.writeToken(result.kept, credential) }
+            catch (_: Exception) { return }
+            // Every other session of the two profiles is revoked at their (same) hub: no orphan stays alive.
+            listOfNotNull(keptOld, droppedOld).filter { it != credential }.distinct().forEach { runCatching { queueRevoke(result.kept.hub, it) } }
+            revokePending()
+            loadMemo(dropped.id)?.let { memo -> if (droppedWasActive || loadMemo(result.kept.id) == null) runCatching { profiles.vault(result.kept.id, "telegram-memo").write(memo.toString()) } }
+            // The folded profile's own data goes with it (the kept one holds the account's data); a write still in flight must not bring it back.
+            if (droppedWasActive) { dropPendingSave(); cacheEpoch++ }
+            cache.clearProfile(dropped.id); fileOpener.purgeProfile(dropped.id)
+            // The dropped profile's keys move to the kept one (same account on the same hub): nothing the person paired is lost.
+            runCatching { E2eeStore.forProfile(getApplication(), result.kept.id).absorb(E2eeStore.forProfile(getApplication(), dropped.id)) }
+            runCatching { E2eeStore.destroy(getApplication(), dropped.id) }
+            profiles.destroy(dropped.id)
+            identitySaved = null
+            _telegramMemo.value = loadMemo(result.kept.id)
+        }
+        book = result.book
+        bindRing()
+        runCatching { profiles.save(book) }
+        _book.value = book
     }
     /** Invoked only by the explicit developer form in debug builds, never intent extras. */
     fun connectLocal(port: String) {
         if (!BuildConfig.DEBUG) return
         val number = port.toIntOrNull()?.takeIf { it in 1024..65535 } ?: return
-        disconnect(); vault.clear(); engine.signOut()
+        detachActive()
         endpoint = "http://10.0.2.2:$number/ui"; token = "dev-token"; _signedIn.value = true
         failures = 0
         connect()
@@ -1006,7 +1228,7 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
         if (active && token != null && socket == null) connect()
         else if (!active) { persistNow(engine.state); disconnect(); engine.disconnected() }
     }
-    fun retry() { failures = 0; disconnect(); if (foreground && token != null) connect() }
+    fun retry() { failures = 0; _connectTrouble.value = false; disconnect(); if (foreground && token != null) connect() }
     private fun connect() {
         if (!bootstrapped) return
         val credential = token ?: return
@@ -1020,7 +1242,7 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
             .apply { workspaceId?.let { addQueryParameter("workspaceId", it) } }.build()
         socket = http.newWebSocket(Request.Builder().url(url).header("Authorization", "Bearer $credential").build(), object : WebSocketListener() {
             private fun current(block: () -> Unit) { viewModelScope.launch(Dispatchers.Main.immediate) { if (stamp == generation) block() } }
-            override fun onOpen(webSocket: WebSocket, response: Response) = current { failures = 0; engine.connected() }
+            override fun onOpen(webSocket: WebSocket, response: Response) = current { failures = 0; _connectTrouble.value = false; engine.connected() }
             // Parse here, on OkHttp's reader thread (frames arrive in order, and posts to main keep it).
             override fun onMessage(webSocket: WebSocket, text: String) { val frame = HubEngine.parseFrame(text); current { engine.receive(frame) } }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
@@ -1036,23 +1258,112 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
     private fun lost() {
         ++generation; socket = null
         engine.disconnected("Связь потеряна. Переподключаемся…")
+        if (token == null) _connectTrouble.value = false
         if (!foreground || token == null) return
         val delayMs = minOf(30_000L, 1000L shl minOf(failures++, 5))
+        if (failures >= 3) _connectTrouble.value = true
         reconnect = viewModelScope.launch { delay(delayMs); connect() }
     }
     private fun disconnect() {
         ++generation; reconnect?.cancel(); reconnect = null
         socket?.close(1000, null); socket = null
     }
-    /** [keepSealed]: leave the stored (hub-bound) session in place — a hub switch whose revocation could not be
-     *  queued keeps it so the next start finds it foreign to the new hub and revokes it where it was issued. */
-    private fun expireLogin(keepSealed: Boolean = false) {
-        invalidateAuth(); forgetTelegramMemo(); workspaceChecked = false
-        disconnect(); if (!keepSealed) vault.clear(); token = null; _signedIn.value = false
-        dropPendingSave(); cacheEpoch++; cacheScope = null; conversations.clear()
+    /**
+     * Leaves the active profile WITHOUT touching its data: drafts and caches are written under its id first, the socket
+     * closes, late answers are dropped (epoch). Nothing is revoked or wiped; [enter] brings another namespace in.
+     */
+    private fun detachActive(save: Boolean = true) {
+        if (save) persistNow(engine.state)
+        invalidateAuth(); fileOpener.cancel(); closePair()
+        disconnect(); dropPendingSave(); cacheEpoch++; cacheScope = null; conversations.clear()
         _restoring.value = false; restoredOwner = null; engine.signOut()
+        pushOwner.clear(); pushRegistered = null; identitySaved = null; lastPrivateIds = null
+        workspaceId = null; workspaceChecked = false; failures = 0; _connectTrouble.value = false
+        token = null; _signedIn.value = false; _telegramMemo.value = null
+        notificationTarget = null; notificationWorkspace = null
+        cancelLogin()
     }
-    /** The revocation must reach the hub that issued the session, even after the person switched hubs. Old entries are bare tokens of the default hub. */
+    /** The hub refused the session: this profile signs out only. It stays in the list with its drafts and caches until
+     *  the account signs in again (the same account folds back into it, [identifyActive]). */
+    private fun expireLogin() {
+        val id = book.activeId.takeIf { token != "dev-token" }
+        detachActive()
+        id?.let { profiles.clearToken(it) }
+        _book.value = book
+    }
+    /** Tells the active profile's hub this phone no longer takes pushes (the socket must still be open). */
+    private fun unregisterPush() {
+        pushToken.read()?.let { device -> engine.command("unregister_push", buildJsonObject { put("deviceToken", device); put("platform", "android") }) }
+    }
+    /** Points the app at [profile]: its hub, its session, its namespace. Everything of the previous one is already detached. */
+    private fun enter(profile: Profile) {
+        val credential = profiles.token(profile)
+        book = book.activate(profile.id)
+        bindRing()
+        runCatching { profiles.save(book) }
+        runCatching { HubConfig.save(getApplication(), profile.hub) }
+        _book.value = book
+        hub = profile.hub; endpoint = HubUrl.ui(hub); _hubBase.value = hub
+        addingFrom = null; _addingServer.value = false
+        _publicConfig.value = null
+        workspaceChecked = false; workspaceId = null; failures = 0
+        _telegramMemo.value = loadMemo(profile.id)
+        token = credential; _signedIn.value = credential != null
+        _authError.value = if (credential == null) "Вход на сервере ${HubUrl.label(profile.hub)} истёк. Войдите снова — черновики сохранены" else null
+        if (credential != null && foreground) connect()
+    }
+    /**
+     * `activate(profile)` (docs/SERVER-PROFILES.md): saves this profile's drafts, closes the socket, drops late answers
+     * (cacheEpoch), switches hub + session, loads the other profile's namespace and connects. No revoke, no wipe.
+     * Pushes follow: the old hub is told to stop, the new one registers on its first snapshot.
+     */
+    fun activateProfile(id: String): Boolean {
+        val target = book.get(id) ?: return false
+        if (id == book.activeId && token != null) return true
+        if (token != null && engine.state.activeAccess && !_restoring.value && !persistNow(engine.state)) {
+            engine.error("Не удалось сохранить черновики. Сервер не переключён"); return false
+        }
+        if (token != null) unregisterPush()
+        detachActive(save = false)
+        enter(target)
+        return true
+    }
+    /** «Отмена» on the sign-in screen opened by «Добавить сервер»: back to the profile that was active. */
+    fun cancelAddServer() {
+        val from = addingFrom ?: return
+        cancelPairing(); invalidateAuth()
+        book.get(from)?.let { activateProfile(it.id) } ?: run { addingFrom = null; _addingServer.value = false }
+    }
+    /** «Выйти»: the profile's session is revoked at ITS hub (queued and retried if the hub is unreachable), then it is forgotten here. */
+    fun signOutProfile(id: String) = removeProfile(id, revoke = true)
+    /** «Забыть на этом телефоне»: local only; use when the hub cannot be reached. */
+    fun forgetProfile(id: String) = removeProfile(id, revoke = false)
+    private fun removeProfile(id: String, revoke: Boolean) {
+        val profile = book.get(id) ?: return
+        val wasActive = id == book.activeId
+        if (revoke) profiles.token(profile)?.let { credential ->
+            // The only copy of the token goes away only once its revocation is durably queued.
+            try { queueRevoke(profile.hub, credential) } catch (_: Exception) { engine.error("Не удалось выйти: нет места в хранилище телефона"); return }
+        }
+        if (wasActive) { if (token != null && revoke) unregisterPush(); detachActive(save = false) }
+        val removed = book.remove(id)
+        val wasLegacy = book.legacyOwner == id
+        book = removed.book
+        bindRing()
+        runCatching { profiles.save(book) }
+        _book.value = book
+        if (revoke) revokePending()
+        cache.clearProfile(id); if (wasLegacy) cache.clearLegacy()
+        profiles.destroy(id); fileOpener.purgeProfile(id)
+        runCatching { E2eeStore.destroy(getApplication(), id, wasLegacy) }
+        profile.userId?.let { prefs.edit().remove(workspacePrefKey(profile.hub, it)).apply() }
+        androidx.core.app.NotificationManagerCompat.from(getApplication()).cancelAll()
+        if (book.profiles.isEmpty()) { archived.clear(); saved.remove<HashMap<String, String>>("accountDrafts") }
+        if (!wasActive) return
+        browserSignIn.clear(); addingFrom = null; _addingServer.value = false
+        removed.next?.let(::enter)
+    }
+    /** The revocation must reach the hub that issued the session, even after the person forgot its profile. Old entries are bare tokens of the default hub. */
     /** Queue a session for revocation at [base] (never overwrites another pending one). Throws if not stored. */
     private fun queueRevoke(base: String, credential: String) = synchronized(revokeLock) {
         pendingRevoke.write(RevokeQueue.add(pendingRevoke.read(), base, credential))
@@ -1078,62 +1389,43 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
             if (rest == null) pendingRevoke.clear() else runCatching { pendingRevoke.write(rest) }
         }
     }
+    /** «Выйти из аккаунта»: the active profile signs out (revoked at its hub). The next profile, if any, becomes active; the last one leaves the sign-in screen. */
     fun logout() {
-        // Revoke on the hub too (iOS does since e87ef1b): clearing the phone alone left a copied token alive.
-        // A revocation that did not land (offline, 5xx) is kept sealed and retried on the next start.
-        token?.let { credential -> queueRevoke(hub, credential); revokePending() }
-        pushToken.read()?.let { engine.command("unregister_push", buildJsonObject { put("deviceToken", it); put("platform", "android") }) }
-        forgetAccountLocally()
+        val id = book.activeId
+        if (id != null && token != "dev-token") signOutProfile(id) else detachActive(save = false)
     }
     /**
      * Google Play: the account is deleted from inside the app. The hub removes it in one transaction, kills every
-     * session token and drops this phone's push token itself, so nothing is revoked here — only the phone is cleared,
+     * session token and drops this phone's push token itself, so nothing is revoked here — only the profile is forgotten,
      * exactly as on logout. Throws the hub's own message on refusal (409: owner of a team with members, platform owner).
      */
     suspend fun deleteAccount() {
         api("/api/account/delete", "POST", buildJsonObject { put("confirm", "DELETE") })
-        forgetAccountLocally()
+        book.activeId?.let(::forgetProfile)
     }
     /**
-     * Points the app at another hub (iOS: Settings → hub URL). Returns null on success, else the text to show.
-     * A session belongs to one hub, so switching signs the person out of the old one (revoked there, best effort)
-     * and the sign-in screen appears. Nothing changes unless the new hub answers `/health` with `{"ok":true}`.
+     * «Свой сервер» / «Добавить сервер» / a `ccremote://connect` link (iOS: Settings → hub URL). Returns null on success, else the text to show.
+     * Signed in: the active profile stays as it is (listed, its session and data untouched) and the sign-in screen opens for
+     * the new address; the sign-in then ADDS a profile. Signed out: only the address the sign-in screen uses changes.
+     * Nothing changes unless the new hub answers `/health` with `{"ok":true}`.
      */
     suspend fun switchHub(raw: String): String? {
         val base = HubUrl.normalize(raw) ?: return "Введите адрес вида https://hub.example.com"
-        if (base == hub) return null
+        val signed = token != null
+        if (base == hub && !signed) return null
         val hubBefore = hub
         val tokenBefore = token
         probeHub(base)?.let { return it }
         // The probe suspends: a sign-in or another switch (a connect link, the dialog) may have landed meanwhile.
-        // This older call must not revoke that newer session or overwrite the newer choice.
         if (hub != hubBefore || token != tokenBefore) return "Сервер уже изменён — повторите подключение"
-        // Transaction: caches and drafts are the person's data, so nothing is destroyed until the new address is
-        // stored. The hub is committed first; the old session stays sealed for the OLD hub, so even a process
-        // death right after the commit never sends it to the new one. A failed commit changes nothing.
-        val oldHub = hub
-        val credential = token
-        // The stored session is the only copy of the old token: it is removed only once its revocation is
-        // durably queued. If queuing fails it stays, sealed for the old hub — foreign on the new one, so the next
-        // start revokes it there instead of losing it with the session still valid.
-        var queued = credential == null
-        when (val outcome = HubSwitch.run(
-            commit = { HubConfig.save(getApplication(), base) },
-            clearCredential = {
-                queued = credential == null || runCatching { queueRevoke(oldHub, credential) }.isSuccess
-                queued && vault.clear()
-            },
-        )) {
-            is HubSwitch.Outcome.Failed -> return outcome.message
-            HubSwitch.Outcome.Committed -> Unit
+        try { HubConfig.save(getApplication(), base) } catch (e: Exception) { return e.message ?: "Не удалось сохранить адрес сервера" }
+        if (signed) {
+            val from = book.activeId.takeIf { token != "dev-token" }
+            if (!_restoring.value && engine.state.activeAccess && !persistNow(engine.state)) return "Не удалось сохранить черновики. Сервер не добавлен"
+            unregisterPush()
+            detachActive(save = false)
+            addingFrom = from; _addingServer.value = from != null
         }
-        // Committed: now the old session is revoked where it was issued, while the old socket is still open for
-        // the push unregistration, and only then are caches and drafts dropped.
-        credential?.let {
-            if (queued) runCatching { revokePending() }
-            pushToken.read()?.let { device -> engine.command("unregister_push", buildJsonObject { put("deviceToken", device); put("platform", "android") }) }
-        }
-        forgetAccountLocally(keepSealed = !queued)
         hub = base; endpoint = HubUrl.ui(base); _hubBase.value = base
         _authError.value = null
         _publicConfig.value = null
@@ -1154,13 +1446,6 @@ class HubViewModel(application: Application, private val saved: SavedStateHandle
         } catch (e: IllegalArgumentException) {
             "Некорректный адрес сервера"
         }
-    }
-    private fun forgetAccountLocally(keepSealed: Boolean = false) {
-        pushOwner.clear(); pushRegistered = null; lastIdentity.clear(); identitySaved = null
-        androidx.core.app.NotificationManagerCompat.from(getApplication()).cancelAll()
-        expireLogin(keepSealed); cancelLogin()
-        cache.clear(); browserSignIn.clear(); workspaceId = null
-        archived.clear(); saved.remove<HashMap<String, String>>("accountDrafts")
     }
     override fun onCleared() {
         disconnect()

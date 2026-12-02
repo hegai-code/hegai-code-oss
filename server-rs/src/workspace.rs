@@ -779,6 +779,7 @@ impl WorkspaceStore {
         // web reads. Hub-owned DDL so a fresh hub serves an empty board.
         crate::board::init_board_schema(&conn)?;
         crate::telegram_login::init_schema(&conn)?;
+        crate::phone_pairing::init_schema(&conn)?;
         crate::github_login::init_schema(&conn)?;
         crate::github_grant::init_schema(&conn)?;
         crate::access_registration::init_schema(&conn)?;
@@ -1972,7 +1973,9 @@ impl WorkspaceStore {
         if existing_role.as_deref() == Some("owner") {
             return Err("you already own this team".into());
         }
-        tx.execute("INSERT INTO memberships(workspace_id,user_id,role,created_at) VALUES(?1,?2,?3,?4) ON CONFLICT(workspace_id,user_id) DO UPDATE SET role=excluded.role WHERE memberships.role<>'owner'",params![workspace_id,user_id,role,now]).map_err(db_err)?;
+        // Never changes an existing member's role (a manager invited as
+        // «member» stays a manager); the invitation is just used up.
+        tx.execute("INSERT INTO memberships(workspace_id,user_id,role,created_at) VALUES(?1,?2,?3,?4) ON CONFLICT(workspace_id,user_id) DO NOTHING",params![workspace_id,user_id,role,now]).map_err(db_err)?;
         tx.execute(
             "UPDATE invitations SET accepted_by=?2,accepted_at=?3,created_membership=?4 WHERE invitation_id=?1",
             params![
@@ -1983,20 +1986,6 @@ impl WorkspaceStore {
             ],
         )
         .map_err(db_err)?;
-        // An invitation that CHANGED an existing member's role is a role change
-        // like any other: audited (actor = whoever issued the invitation, so it
-        // shows in that person's review list) with from → to.
-        if let Some(from) = existing_role.as_deref().filter(|from| *from != role) {
-            insert_audit(
-                tx,
-                &workspace_id,
-                &created_by,
-                "membership.role_changed",
-                "member",
-                user_id,
-                &json!({"role": role, "from": from, "via": "invitation"}),
-            )?;
-        }
         insert_audit(
             tx,
             &workspace_id,
@@ -2036,10 +2025,26 @@ impl WorkspaceStore {
             .lock()
             .map_err(|_| "workspace database lock poisoned".to_string())?;
         let tx = conn.unchecked_transaction().map_err(db_err)?;
-        let changed=tx.execute("UPDATE memberships SET role=?3 WHERE workspace_id=?1 AND user_id=?2 AND role<>'owner'",params![workspace_id,user_id,role]).map_err(db_err)?;
-        if changed == 0 {
-            return Err("member not found or is workspace owner".into());
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT role FROM memberships WHERE workspace_id=?1 AND user_id=?2",
+                params![workspace_id, user_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        match current.as_deref() {
+            None | Some("owner") => return Err("member not found or is workspace owner".into()),
+            // Re-picking the role a person already has is not a change: no
+            // audit row, and their open invitations stay.
+            Some(r) if r == role => return Ok(()),
+            Some(_) => {}
         }
+        tx.execute(
+            "UPDATE memberships SET role=?3 WHERE workspace_id=?1 AND user_id=?2 AND role<>'owner'",
+            params![workspace_id, user_id, role],
+        )
+        .map_err(db_err)?;
         insert_audit(
             &tx,
             workspace_id,
@@ -2049,6 +2054,9 @@ impl WorkspaceStore {
             user_id,
             &json!({"role":role}),
         )?;
+        // A changed role withdraws the person's open invitations here: an
+        // older one must not carry the previous role back in.
+        crate::access::revoke_open_invitations(&tx, workspace_id, user_id)?;
         tx.commit().map_err(db_err)
     }
 

@@ -114,6 +114,32 @@ pub(crate) fn remove_membership_rows(
         params![workspace_id, user_id],
     )
     .map_err(db_err)?;
+    revoke_open_invitations(tx, workspace_id, user_id)
+}
+
+/// Withdraw every still-open invitation to `workspace_id` addressed to
+/// `user_id`: by their account e-mail and by any Telegram handle on their
+/// identities (invitations by @username carry it in `telegram_username`).
+/// Called when the person is removed or their role changes, so a stale
+/// invitation cannot bring back a role the owner has since taken away.
+pub(crate) fn revoke_open_invitations(
+    tx: &Connection,
+    workspace_id: &str,
+    user_id: &str,
+) -> Result<(), String> {
+    tx.execute(
+        "DELETE FROM invitations WHERE workspace_id=?1 AND accepted_at IS NULL AND email<>'' \
+         AND lower(trim(email))=(SELECT lower(trim(email)) FROM users WHERE user_id=?2)",
+        params![workspace_id, user_id],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "DELETE FROM invitations WHERE workspace_id=?1 AND accepted_at IS NULL AND telegram_username IS NOT NULL \
+         AND telegram_username IN (SELECT lower(ltrim(label,'@')) FROM identities \
+         WHERE provider='telegram' AND user_id=?2 AND label LIKE '@%')",
+        params![workspace_id, user_id],
+    )
+    .map_err(db_err)?;
     Ok(())
 }
 
@@ -1212,6 +1238,17 @@ impl WorkspaceStore {
             .lock()
             .map_err(|_| "workspace database lock poisoned".to_string())?;
         let tx = conn.unchecked_transaction().map_err(db_err)?;
+        // An account being erased stays suspended until the erasure finishes.
+        let erasing: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM account_deletions WHERE user_id=?1)",
+                [user_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if erasing {
+            return Err("account deletion is in progress".into());
+        }
         let changed = tx
             .execute(
                 "UPDATE user_access SET state='active',suspended_at=NULL,suspended_by=NULL,suspend_reason=NULL,updated_at=?2 WHERE user_id=?1 AND state='suspended'",
@@ -2251,6 +2288,99 @@ mod tests {
             .is_err());
         assert_eq!(role_of(&s, "o"), "member");
         assert_eq!(role_of(&s, "m"), "owner");
+    }
+
+    fn invitation_fixture() -> (WorkspaceStore, String) {
+        let s = WorkspaceStore::open_memory();
+        s.ensure_user("o", "o@x", None).unwrap();
+        s.ensure_user("m", "m@x", None).unwrap();
+        let w = s.create_organization("o", "Team", "o").unwrap();
+        let wid = w["workspaceId"].as_str().unwrap().to_string();
+        (s, wid)
+    }
+
+    fn open_invitations(s: &WorkspaceStore, wid: &str) -> i64 {
+        s.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM invitations WHERE workspace_id=?1 AND accepted_at IS NULL",
+                [wid],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn role_in(s: &WorkspaceStore, wid: &str, who: &str) -> Option<String> {
+        s.members("o", wid)
+            .unwrap()
+            .iter()
+            .find(|m| m["userId"] == who)
+            .map(|m| m["role"].as_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn a_second_invitation_to_a_removed_person_cannot_bring_them_back() {
+        let (s, wid) = invitation_fixture();
+        let first = s.invite("o", &wid, "m@x", "member").unwrap();
+        let second = s.invite("o", &wid, "m@x", "manager").unwrap();
+        s.accept_invitation("m", first["token"].as_str().unwrap())
+            .unwrap();
+        s.remove_member("o", &wid, "m").unwrap();
+        assert_eq!(open_invitations(&s, &wid), 0);
+        assert!(s
+            .accept_invitation("m", second["token"].as_str().unwrap())
+            .is_err());
+        assert_eq!(role_in(&s, &wid, "m"), None);
+    }
+
+    #[test]
+    fn an_invitation_never_changes_an_existing_members_role() {
+        let (s, wid) = invitation_fixture();
+        let first = s.invite("o", &wid, "m@x", "manager").unwrap();
+        s.accept_invitation("m", first["token"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(role_in(&s, &wid, "m").as_deref(), Some("manager"));
+        let stale = s.invite("o", &wid, "m@x", "member").unwrap();
+        s.accept_invitation("m", stale["token"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(role_in(&s, &wid, "m").as_deref(), Some("manager"));
+        // …and a raise by invitation is no longer a way to promote either.
+        s.set_member_role("o", &wid, "m", "member").unwrap();
+        let raise = s.invite("o", &wid, "m@x", "manager").unwrap();
+        s.accept_invitation("m", raise["token"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(role_in(&s, &wid, "m").as_deref(), Some("member"));
+    }
+
+    #[test]
+    fn a_role_change_withdraws_the_persons_open_invitations() {
+        let (s, wid) = invitation_fixture();
+        let first = s.invite("o", &wid, "m@x", "member").unwrap();
+        s.accept_invitation("m", first["token"].as_str().unwrap())
+            .unwrap();
+        let pending = s.invite("o", &wid, "M@X", "member").unwrap();
+        let other = s.invite("o", &wid, "other@x", "member").unwrap();
+        assert_eq!(open_invitations(&s, &wid), 2);
+        s.set_member_role("o", &wid, "m", "manager").unwrap();
+        assert_eq!(open_invitations(&s, &wid), 1);
+        assert!(s
+            .accept_invitation("m", pending["token"].as_str().unwrap())
+            .is_err());
+        assert_eq!(role_in(&s, &wid, "m").as_deref(), Some("manager"));
+        assert!(other["token"].is_string());
+    }
+
+    #[test]
+    fn re_picking_the_same_role_keeps_the_persons_open_invitations() {
+        let (s, wid) = invitation_fixture();
+        let first = s.invite("o", &wid, "m@x", "member").unwrap();
+        s.accept_invitation("m", first["token"].as_str().unwrap())
+            .unwrap();
+        s.invite("o", &wid, "m@x", "member").unwrap();
+        s.set_member_role("o", &wid, "m", "member").unwrap();
+        assert_eq!(open_invitations(&s, &wid), 1);
+        assert_eq!(role_in(&s, &wid, "m").as_deref(), Some("member"));
     }
 
     #[test]

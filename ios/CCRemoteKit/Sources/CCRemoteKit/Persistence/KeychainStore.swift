@@ -141,6 +141,16 @@ public enum KeychainStore {
         return origin == hub && !token.isEmpty ? token : nil
     }
 
+    /// `loadToken(forHub:)` that tells "no session" from "could not read": a migration must not
+    /// treat a locked Keychain as a signed-out phone.
+    public static func readToken(forHub hub: String) -> LegacyTokenRead {
+        switch read(account: tokenAccount) {
+        case .notFound: return .none
+        case .failed: return .failed
+        case .value(let raw): return LegacyTokenRead.parse(raw, hub: hub)
+        }
+    }
+
     @discardableResult public static func saveToken(_ token: String, hub: String) -> Bool {
         save("\(hub)\n\(token)", account: tokenAccount)
     }

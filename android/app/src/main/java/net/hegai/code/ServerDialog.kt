@@ -49,28 +49,33 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
     val submit = {
         busy = true; failure = null
         scope.launch {
-            val message = model.switchHub(input)
+            // The same reading as the scanner: a pasted `ccremote://connect?hub=…` or `https://host/app` works too.
+            val hub = HubLink.parse(input)
+            val message = if (hub == null) "Это не адрес сервера Hegai Code" else model.switchHub(hub)
             busy = false
             if (message == null) dismiss() else failure = message
         }
         Unit
     }
     AlertDialog(onDismissRequest = { if (!busy) dismiss() },
-        title = { Text("Сервер") },
+        title = { Text(if (signedIn) "Добавить сервер" else "Свой сервер") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Адрес вашего сервера Hegai Code. По умолчанию — ${HubUrl.label(HubUrl.DEFAULT)}.", style = MaterialTheme.typography.bodyMedium)
-                OutlinedTextField(input, { input = it.take(253) }, Modifier.fillMaxWidth(), label = { Text("Адрес") },
+                OutlinedTextField(input, { input = it.take(2048) }, Modifier.fillMaxWidth(), label = { Text("Адрес") },
                     placeholder = { Text("hub.example.com") }, singleLine = true, enabled = !busy,
                     keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Uri))
+                HubLink.parse(input)?.takeIf { HubUrl.label(it) != input.trim() }?.let {
+                    Text("Сервер: ${HubUrl.label(it)}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 OutlinedButton({ scan() }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Outlined.QrCodeScanner, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Сканировать QR-код")
                 }
-                if (signedIn) Text("При смене сервера вы выйдете из аккаунта на этом телефоне.", style = MaterialTheme.typography.bodyMedium)
+                if (signedIn) Text("Сервер будет добавлен к вашим серверам. Текущий вход, черновики и история сохранятся — переключаться можно в Настройках.", style = MaterialTheme.typography.bodyMedium)
                 failure?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
             }
         },
-        confirmButton = { TextButton(submit, enabled = !busy && input.isNotBlank()) { Text("Проверить и сохранить") } },
+        confirmButton = { TextButton(submit, enabled = !busy && input.isNotBlank()) { Text(if (signedIn) "Проверить и добавить" else "Проверить и сохранить") } },
         dismissButton = { TextButton(dismiss, enabled = !busy) { Text("Отмена") } })
 }

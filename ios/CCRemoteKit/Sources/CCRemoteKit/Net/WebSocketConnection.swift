@@ -10,6 +10,13 @@ protocol WebSocketConnection: AnyObject {
     func send(_ text: String, completion: @escaping @MainActor (Error?) -> Void)
     func ping(completion: @escaping @MainActor (Error?) -> Void)
     func cancel()
+    /// HTTP status of the upgrade response once the server has answered it
+    /// (401/403 = the bearer was refused). nil while unknown.
+    var handshakeStatus: Int? { get }
+}
+
+extension WebSocketConnection {
+    var handshakeStatus: Int? { nil }
 }
 
 typealias SocketFactory = @MainActor (
@@ -32,6 +39,8 @@ final class URLSessionSocket: WebSocketConnection {
     }
 
     func resume() { task.resume() }
+
+    var handshakeStatus: Int? { (task.response as? HTTPURLResponse)?.statusCode }
 
     func receive() async throws -> String {
         switch try await task.receive() {

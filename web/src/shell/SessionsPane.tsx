@@ -37,8 +37,11 @@ export const SessionsPane = memo(function SessionsPane({
   showMachines = true,
   onAddColumn,
   onNewChatIn,
+  rpc,
   query = '',
 }: {
+  /** The hub call, for the project menu's «Удалить с машины». */
+  rpc?: CentralState['rpc'];
   /** The side panel's search field: filters the project cards in place. */
   query?: string;
   /** Only what this subtree reads. It used to take the whole `central` object,
@@ -143,6 +146,7 @@ export const SessionsPane = memo(function SessionsPane({
           viewerId={viewerId}
           onAddColumn={onAddColumn}
           onNewChatIn={onNewChatIn}
+          rpc={rpc}
           query={query}
         />
       </div>

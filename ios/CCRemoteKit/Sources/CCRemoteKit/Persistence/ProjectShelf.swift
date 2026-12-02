@@ -307,3 +307,25 @@ public extension SessionSummary {
     /// собственный редактор или терминал человека.
     func isActive(run: ActiveRunInfo?) -> Bool { isLive || run != nil }
 }
+
+extension ProjectTarget {
+    /// True when this target is the folder `root` on `machineId` or lies inside it.
+    /// Used to drop a draft target after that folder was removed from the machine.
+    public func isWithin(machineId: String, root: String) -> Bool {
+        guard self.machineId == machineId else { return false }
+        // Windows machines report `C:\work\app`: compare with forward slashes and,
+        // for a drive or UNC path, case-insensitively — as the file system does.
+        let windows = (root.count >= 2 && root.dropFirst().first == ":")
+            || root.hasPrefix("\\\\") || root.hasPrefix("//")
+        func trimmed(_ p: String) -> String {
+            var out = p.replacingOccurrences(of: "\\", with: "/")
+            if windows { out = out.lowercased() }
+            while out.count > 1, out.hasSuffix("/") { out.removeLast() }
+            return out
+        }
+        let base = trimmed(root), mine = trimmed(cwd)
+        if mine == base { return true }
+        let prefix = base.hasSuffix("/") ? base : base + "/"
+        return mine.hasPrefix(prefix)
+    }
+}

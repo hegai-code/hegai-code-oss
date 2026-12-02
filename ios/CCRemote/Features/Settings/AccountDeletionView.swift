@@ -108,10 +108,7 @@ struct AccountDeletionView: View {
                 do { try await client.eraseLocalAccountData() }
                 catch { UserDefaults.standard.set("Не удалось полностью очистить кэш на устройстве. Очистка повторится при следующем запуске приложения.", forKey: "cc.deletion.localError") }
                 if settings.token == token && settings.hubURL == endpoint {
-                    SignOutCleanup.retire(hubURL: settings.hubURL, token: token, replacingWith: "", client: client)
-                    settings.token = ""
-                    settings.workspaceId = ""
-                    TelegramSignInMemo.forget()
+                    await ProfileSwitcher.signOutActive(settings: settings, client: client)
                 }
             }
             dismiss()
@@ -190,9 +187,7 @@ enum AccountDeletionRecovery {
             defaults.set("Не удалось полностью очистить кэш. Очистка повторится при следующем запуске.", forKey: "cc.deletion.localError")
         }
         if matchesCurrent && settings.token == token && settings.hubURL == endpoint {
-            SignOutCleanup.retire(hubURL: settings.hubURL, token: token, replacingWith: "", client: client)
-            settings.token = ""; settings.workspaceId = ""
-            TelegramSignInMemo.forget()
+            await ProfileSwitcher.signOutActive(settings: settings, client: client)
         }
         return true
     }

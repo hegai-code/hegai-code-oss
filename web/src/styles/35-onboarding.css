@@ -86,3 +86,19 @@
 .phone-hub .team-help { overflow-wrap: anywhere; }
 .phone-hub small { display: block; margin-top: 2px; font-size: var(--size-meta); color: var(--text-muted); }
 .onb-offer { display: flex; flex-direction: column; gap: var(--space-3); }
+
+/* ---- phone pairing (QR sign-in) ---- */
+.pair-phone { display: grid; gap: var(--space-3); margin-bottom: var(--space-4); }
+.pair-live:empty { display: none; }
+.pair-live { font-weight: 600; }
+.pair-body { display: flex; flex-wrap: wrap; gap: var(--space-5); align-items: flex-start; }
+.pair-qr { width: 176px; height: 176px; }
+.pair-info { display: grid; gap: var(--space-2); flex: 1 1 220px; min-width: 0; }
+.pair-info .team-help, .pair-phone .team-help { margin: 0; }
+.pair-code { font: 600 var(--size-screen)/1.2 var(--mono, ui-monospace, monospace); letter-spacing: 0.08em; user-select: all; }
+.pair-claimed { display: grid; gap: var(--space-3); justify-items: start; }
+.pair-device { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.pair-match { font: 700 72px/1 var(--mono, ui-monospace, monospace); }
+.pair-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.pair-row p { margin: 0; }
+.pair-error { color: var(--danger, inherit); }

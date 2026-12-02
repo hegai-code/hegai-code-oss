@@ -264,11 +264,11 @@ export function TeamMembers({ central, workspace, canInvite, onOpen, viewer, onS
       <h3>Приглашение для {invite.email}</h3>
       {invite.telegram
         ? <>
-          <p className="team-help">Отправьте человеку: откройте приложение Hegai Code → «Другой хаб» → {location.host} → «Войти через Telegram».</p>
+          <p className="team-help">Отправьте человеку: установите приложение Hegai Code → на экране входа «Свой сервер» → {location.host} → «Войти через Telegram». Или откройте {location.origin} в браузере и войдите через Telegram.</p>
           {invite.link && <pre className="install-command">{invite.link}</pre>}
           <div className="settings-actions">
             {invite.link && <CopyButton className="btn primary" text={invite.link} label="Скопировать ссылку на бота" />}
-            <CopyButton className="btn" text={`Откройте приложение Hegai Code → «Другой хаб» → ${location.host} → «Войти через Telegram»${invite.link ? ` (${invite.link})` : ''}`} label="Скопировать текст" />
+            <CopyButton className="btn" text={`Установите приложение Hegai Code → на экране входа «Свой сервер» → ${location.host} → «Войти через Telegram». Или откройте ${location.origin} в браузере и войдите через Telegram.${invite.link ? ` (${invite.link})` : ''}`} label="Скопировать текст" />
             <button className="btn" onClick={() => setInvite(null)}>Готово</button>
           </div>
           <p className="team-help">Письмо не уходит. Человек должен войти через Telegram с именем {invite.email}; приглашение действует 7 дней.</p>
@@ -641,6 +641,7 @@ export function WorkspaceSettings({ central, viewer, onWorkspaceCreated, onSelec
     <section className="team-card settings-section"><h3>Сессия</h3><p>{displayName(who)}</p><div className="team-actions"><button className="btn" onClick={() => teamApi.logout().then(() => location.reload())}>Выйти</button><button className="btn danger quiet" onClick={() => deleteAccount(setNote)}>Удалить аккаунт</button></div></section>
     <SignInMethods onChanged={onWorkspaceCreated} />
     <TwoFactorCard /><SignIns />
+    <section className="team-card settings-section"><h3>Первая настройка</h3><div className="team-actions"><button className="btn" onClick={() => navigate({ kind: 'start' })}>Пройти настройку заново</button></div></section>
     {/* Память and Профиль were tabs of their own; they are sections of the
         account now, folded, because they are read rarely and are long. */}
     <AccountFold title="Что помнит хаб"><Memory central={central} /></AccountFold>

@@ -3,67 +3,63 @@ import CCRemoteKit
 
 /// The ONE way the app moves to another hub: the typed address in Settings, the
 /// server sheet on the login screen and a `ccremote://connect` link all end here,
-/// so the old session is revoked the same way whichever door was used.
+/// so the current profile is set aside (not revoked) the same way whichever door was used.
 @MainActor
 enum HubSwitcher {
     /// `/health` probe, then the switch. nil = done; otherwise why nothing changed
     /// (shown under the address field / in the link dialog).
+    /// Returned when the attempt was cancelled; callers that cancelled themselves ignore it.
+    static let cancelledReason = "Подключение отменено"
+
     static func connect(_ plan: HubSwitchPlan, settings: AppSettings, client: CentralClient) async -> String? {
         let expectedHub = settings.hubURL
         let expectedToken = settings.token
+        if Task.isCancelled { return cancelledReason }
         if plan.switching {
             // Nothing is changed unless the new server really is a Hegai Code hub.
-            if let failure = await probe(plan.hub) { return failure }
+            let probeFailure = await probe(plan.hub)
+            // The sheet was closed (or the caller gave up) while /health was in
+            // flight: nothing may change — neither hub nor token.
+            if Task.isCancelled { return cancelledReason }
+            if let failure = probeFailure { return failure }
             // The plan was made for the state before the probe. A sign-in or
-            // another switch that landed meanwhile must not be revoked or
+            // another switch that landed meanwhile must not be set aside or
             // overwritten by this older one.
             guard HegaiAuth.sameHub(settings.hubURL, expectedHub), settings.token == expectedToken else {
                 return "Сервер уже изменён — повторите подключение"
             }
         }
-        return commit(plan, settings: settings, client: client)
+        return await commit(plan, settings: settings, client: client)
     }
 
     /// Stores the plan. nil = stored; otherwise the reason it was not.
-    static func commit(_ plan: HubSwitchPlan, settings: AppSettings, client: CentralClient) -> String? {
+    ///
+    /// Another server no longer replaces the current sign-in: the active profile
+    /// steps aside (it stays signed in, in the list of «Мои серверы») and the
+    /// person signs in on the new one — which then ADDS a profile
+    /// (docs/SERVER-PROFILES.md). A session typed for the new hub is stored as
+    /// that profile right away.
+    static func commit(_ plan: HubSwitchPlan, settings: AppSettings, client: CentralClient) async -> String? {
         if plan.switching {
-            // The session belongs to the hub that issued it. Revoke it at the
-            // OLD hub (the client still points there) and forget it BEFORE the
-            // new address is stored, so the old bearer can never be sent to a
-            // server that never issued it. A token typed for the new hub is
-            // stored only after the hub.
-            // The Keychain copy goes first, and verifiably: if it cannot be
-            // removed, storing the new hub would pair it with the old bearer on
-            // the next launch — so nothing changes, the app stays connected to
-            // the old hub. (The in-memory token is still known to the client,
-            // which revokes it at the old hub in signOut below.)
-            let oldToken = settings.token
-            guard KeychainStore.deleteToken(), KeychainStore.loadToken() == nil else {
-                if !oldToken.isEmpty { KeychainStore.saveToken(oldToken, hub: settings.hubURL) }
-                Haptics.rigid()
-                return "Не удалось завершить текущую сессию, сервер не изменён"
-            }
-            SignOutCleanup.run(hubURL: settings.hubURL, token: oldToken)
-            client.disconnect()
+            await ProfileSwitcher.beginAddServer(hub: plan.hub, settings: settings, client: client)
+            // A hand-pasted token is another session: the Telegram banner is not about it.
             TelegramSignInMemo.forget()
-            settings.token = ""
-            settings.workspaceId = ""
+            guard !plan.token.isEmpty else { return nil }
+            await ProfileSwitcher.adopt(session: plan.token, hub: plan.hub, settings: settings, client: client)
+            return nil
         }
-        settings.hubURL = plan.hub
-        // A hand-pasted token is another session: the Telegram banner is not
-        // about it.
-        if plan.token != settings.token { TelegramSignInMemo.forget() }
-        // Clearing the token on the same hub is signing out: the live connection
-        // must not keep the old bearer until the next launch.
-        // (a different pasted token is another account: same cleanup).
-        if !plan.switching {
-            SignOutCleanup.retire(hubURL: settings.hubURL, token: settings.token,
-                                  replacingWith: plan.token, client: client)
-        }
-        settings.token = plan.token
+        // Clearing the token on the same hub is signing out of that profile: the
+        // live connection must not keep the old bearer until the next launch.
         if plan.token.isEmpty {
-            settings.workspaceId = ""
-            Haptics.rigid()
+            if settings.profiles.active != nil {
+                await ProfileSwitcher.signOutActive(settings: settings, client: client)
+            }
+            return nil
+        }
+        // A different pasted token on the same hub is another session: another profile
+        // (it folds into the same one once the hub says it is the same person).
+        if plan.token != settings.token {
+            await ProfileSwitcher.adopt(session: plan.token, hub: settings.hubURL, settings: settings, client: client)
             return nil
         }
         client.connect(endpoint: settings.hubURL, token: settings.token,
@@ -144,7 +140,7 @@ struct HubConnectPrompt: ViewModifier {
     private var title: String { "Подключиться к серверу \(host)?" }
     private var message: String {
         guard !settings.token.isEmpty else { return "Войдёте на этом сервере под своей учётной записью." }
-        return "Вы выйдете из аккаунта на \(HubSwitchPlan.label(settings.hubURL))."
+        return "Сервер будет добавлен к вашим серверам. Вход на \(HubSwitchPlan.label(settings.hubURL)) сохранится."
     }
 
     private func confirm() {
@@ -153,9 +149,15 @@ struct HubConnectPrompt: ViewModifier {
                                             draftHub: hub, draftToken: "") else { return }
         router.pendingHubLink = nil
         guard plan.switching else { return }
+        // A server this phone already has a profile for: that profile, not a second sign-in.
+        if let known = settings.profiles.profiles.filter({ HegaiAuth.sameHub($0.hub, hub) })
+            .max(by: { $0.addedAt < $1.addedAt }) {
+            Task { await ProfileSwitcher.activate(known.id, settings: settings, client: client) }
+            return
+        }
         Task {
             // Same path as typing the address by hand: /health probe, then the
-            // transaction that revokes the old session.
+            // profile switch (the current one is kept, not revoked).
             if let reason = await HubSwitcher.connect(plan, settings: settings, client: client) {
                 failure = reason
             }

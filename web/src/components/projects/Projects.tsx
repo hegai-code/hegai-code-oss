@@ -9,6 +9,7 @@ import type { CentralState } from '../../useCentral.js';
 import { AdoptPanel } from './AdoptPanel.js';
 import { ProjectDetail } from './ProjectDetail.js';
 import { askConfirm } from '../../dialogs.js';
+import { errorTextOf } from '../../errorText.js';
 
 /**
  * «Проекты» — the fleet's work, with the MACHINE as the axis.
@@ -299,8 +300,8 @@ export function Projects({
     async (row: Row) => {
       const ok = await askConfirm(
         `Убрать «${row.label}» из списка проектов?\n\n${row.cwd}\n\n` +
-          'Папка на диске останется на месте — исчезнет только строка здесь.',
-        { confirmLabel: 'Убрать', danger: true },
+          'Папка на машине останется на месте — исчезнет только строка в этом списке.',
+        { confirmLabel: 'Убрать из списка', danger: true },
       );
       if (!ok) return;
       setBusyCwd(row.cwd);
@@ -317,7 +318,7 @@ export function Projects({
         }
         refresh();
       } catch (err) {
-        setError((err as Error).message);
+        setError(errorTextOf(err));
       } finally {
         setBusyCwd(null);
       }

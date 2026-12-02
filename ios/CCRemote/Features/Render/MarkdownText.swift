@@ -1,17 +1,37 @@
 import SwiftUI
 import MarkdownUI
+import CCRemoteKit
 
 /// Assistant prose rendered as GFM markdown, themed to the design system.
 /// Shared by history and the throttled streaming tail.
-struct MarkdownText: View, Equatable {
+///
+/// Не `Equatable` сама: ей нужно окружение (есть ли у экрана сессия — тогда ссылки на файлы машины
+/// живые, иначе обычный текст), а сравнение по свойствам его не видит. Дешёвый `==` остался у
+/// `MarkdownBody`, который она строит.
+struct MarkdownText: View {
     let text: String
     var activityURL: URL? = nil
     var activityCount: Int = 0
+    @Environment(\.filePreviewSource) private var fileSource
+    @Environment(\.fileLinkBase) private var linkBase
+
+    var body: some View {
+        MarkdownBody(text: text, activityURL: activityURL, activityCount: activityCount, filesLinked: fileSource != nil, linkBase: linkBase)
+            .equatable()
+    }
+}
+
+private struct MarkdownBody: View, Equatable {
+    let text: String
+    let activityURL: URL?
+    let activityCount: Int
+    let filesLinked: Bool
+    let linkBase: String?
 
     private var content: String {
-        guard let activityURL else { return text }
+        guard let activityURL else { return FileLinks.rewrite(text, linked: filesLinked, baseDir: linkBase) }
         let chrome = ActivityChromeCache.shared.chrome(for: text)
-        return chrome.markdown + (chrome.inline ? " " : "\n\n")
+        return FileLinks.rewrite(chrome.markdown, linked: filesLinked, baseDir: linkBase) + (chrome.inline ? " " : "\n\n")
             + "[⚙︎\u{00A0}**\(activityCount)**](\(activityURL.absoluteString))"
     }
     var body: some View {
@@ -207,7 +227,7 @@ struct StreamingMarkdownText: View {
     }
 
     var body: some View {
-        MarkdownText(text: rendered, activityURL: activityURL, activityCount: activityCount).equatable()
+        MarkdownText(text: rendered, activityURL: activityURL, activityCount: activityCount)
             .onChange(of: text, initial: true) { _, value in
                 latest.text = value
                 if value != rendered, !waiting { waiting = true }

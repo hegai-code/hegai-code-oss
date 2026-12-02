@@ -4,6 +4,7 @@ import type { UsageInfo, UsageLimit } from '@cc-remote/shared';
 import { budgetResetMs, budgetWindowLabel, useSeat, type BudgetInfo } from '../appHooks.js';
 import { codexOnGateway, withoutClaudeOff } from './runtimeChips.js';
 import { AgentMark } from './AgentMark.js';
+import { usageLabelRu } from '../labelText.js';
 import { fmtSpan, paceOf, paceText, windowMsOf, worsePace, type Pace } from './usagePace.js';
 
 /**
@@ -189,7 +190,7 @@ function CompactMeterlets({ limits }: { limits: UsageLimit[] }) {
   const tip = rows
     .map(({ l, pace }) => {
       const t = paceText(pace);
-      return `${l.label}: ${Math.round(l.percent)}%${t ? ` — ${t}` : ''}`;
+      return `${usageLabelRu(l.label)}: ${Math.round(l.percent)}%${t ? ` — ${t}` : ''}`;
     })
     .join('\n');
 
@@ -229,7 +230,7 @@ function LimitRow({ l }: { l: UsageLimit }) {
   const pace = paceOf(l);
   return (
     <div className={`uwin pace-${pace.status}`} title={paceText(pace) || undefined}>
-      <span className="uwin-label">{l.label}</span>
+      <span className="uwin-label">{usageLabelRu(l.label)}</span>
       <PaceBar percent={l.percent} pace={pace} cls="uwin" />
       <span className="uwin-val">{Math.round(l.percent)}%</span>
       <span className="uwin-reset">{fmtReset(l.resetsAt)}</span>

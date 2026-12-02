@@ -43,6 +43,93 @@ pub(crate) async fn request(
     }
 }
 
+/// `POST /api/admin/users/{user_id}/delete {confirm:"DELETE"}`: a platform
+/// admin deletes another person's account. It is the SAME erasure the person
+/// can request for themselves (`request` above): tombstones, sessions revoked,
+/// devices revoked, hosted data erased by `reconcile`. Not available for
+/// oneself, for another admin or the hub owner, or for a person who owns a
+/// team with other members (ownership never moves silently).
+pub(crate) async fn admin_delete(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(target): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let actor = gate!(admin_mutation_user(&headers, &st));
+    gate!(require_active(&st, &actor));
+    if body["confirm"] != "DELETE" {
+        return api_error(StatusCode::BAD_REQUEST, "Подтвердите удаление.");
+    }
+    if target == actor {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Свою учётку здесь удалить нельзя: используйте удаление аккаунта в профиле.",
+        );
+    }
+    if target == st.bootstrap_user_id || st.platform_admins.contains(&target) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"code":"privileged_account","error":"Администратора нельзя удалить: сначала снимите с него полномочия."})),
+        )
+            .into_response();
+    }
+    match st.workspaces.user_exists(&target) {
+        Ok(true) => {}
+        Ok(false) => return api_error(StatusCode::NOT_FOUND, "Человек не найден."),
+        Err(e) => return store_failure(e),
+    }
+    match st.workspaces.deletion_pending(&target) {
+        Ok(false) => {}
+        Ok(true) => return api_error(StatusCode::CONFLICT, "Удаление уже выполняется."),
+        Err(e) => return store_failure(e),
+    }
+    let transfers = match st.workspaces.deletion_preview(&target) {
+        Ok(v) => v["transfers"].clone(),
+        Err(e) => return store_failure(e),
+    };
+    if let Some(teams) = transfers.as_array().filter(|v| !v.is_empty()) {
+        let names: Vec<&str> = teams.iter().filter_map(|v| v["name"].as_str()).collect();
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"code":"team_has_members","teams":teams,"error":format!("Человек владеет командой с участниками ({}). Сначала передайте команду другому владельцу.", names.join(", "))})),
+        )
+            .into_response();
+    }
+    let receipt = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    st.hub.send(HubCmd::RequestAccountDeletion {
+        user_id: target.clone(),
+        transfers,
+        receipt: receipt.clone(),
+        reply,
+    });
+    match receive.await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return refusal(StatusCode::CONFLICT, e),
+        Err(_) => {
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Удаление недоступно. Повторите попытку.",
+            )
+        }
+    }
+    // The erasure deletes every audit row that names the person, so the row
+    // names the erasure (a receipt prefix), never the person or their address.
+    if let Some(ws) = st.workspaces.audit_workspace_for(&actor) {
+        let _ = st.workspaces.audit(
+            &ws,
+            &actor,
+            "user.deleted_by_admin",
+            "user",
+            &format!("erasure:{}", &crate::workspace::hash_token(&receipt)[..16]),
+            &json!({}),
+        );
+    }
+    println!("[access] account deletion requested by an admin");
+    st.hub.send(HubCmd::RefreshWorkspaceState);
+    (StatusCode::ACCEPTED, Json(json!({"status":"pending"}))).into_response()
+}
+
 /// Random receipt in a POST body, never an account id or credential in a URL.
 pub(crate) async fn status(
     State(st): State<AppState>,

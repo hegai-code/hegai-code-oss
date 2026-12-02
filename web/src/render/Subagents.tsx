@@ -128,6 +128,9 @@ function useNow(on: boolean): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!on) return;
+    // A clock switched back on (a panel unfolded) must not show the hour it
+    // was switched off at for its first second.
+    setNow(Date.now());
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, [on]);
@@ -164,21 +167,13 @@ function quietFor(agent: Subagent | undefined, now: number): number | undefined 
   return quiet >= QUIET_MS ? quiet : undefined;
 }
 
-/** Counters in one muted run: «12 вызовов · 41k токенов · 1:23». */
-function Meta({ agent, now }: { agent?: Subagent; now: number }) {
-  if (!agent) return null;
+/** «12 вызовов · 41k токенов» — what the work cost, for the opened card. */
+function costOf(agent: Subagent | undefined): string[] {
+  if (!agent) return [];
   const parts: string[] = [];
   if (agent.toolUses !== undefined) parts.push(`${agent.toolUses} ${pluralRu(agent.toolUses, ['вызов', 'вызова', 'вызовов'])}`);
   if (agent.tokens) parts.push(`${fmtTokens(agent.tokens)} токенов`);
-  const end = agent.status === 'running' ? now : (agent.endedAt ?? now);
-  parts.push(fmtClock(end - agent.startedAt));
-  const quiet = quietFor(agent, now);
-  return (
-    <span className="sa-meta">
-      {parts.join(' · ')}
-      {quiet !== undefined && <span className="sa-quiet"> · тихо {fmtClock(quiet)}</span>}
-    </span>
-  );
+  return parts;
 }
 
 /** «Opus 5.5», «Sonnet», «gpt-5.6-sol» — the model a helper runs on. */
@@ -234,12 +229,40 @@ function Steps({ agent }: { agent: Subagent }) {
   return <Trail steps={steps} live={agent.status === 'running' && !!agent.lastAction} all />;
 }
 
-/** «Explore · Opus 5.5» — who works, on what model, as one quiet line. */
-function WhoLine({ kind, model }: { kind?: string; model?: string }) {
-  const parts = [kind, model].filter(Boolean);
+/** «Explore · Opus 5.5 · 12 вызовов» — who works, on what model (and, on a
+ *  helper's opened card, what it cost so far), as one quiet line. */
+function WhoLine({ kind, model, extra = [] }: { kind?: string; model?: string; extra?: string[] }) {
+  const parts = [kind, model, ...extra].filter(Boolean);
   return parts.length ? <div className="sa-who">{parts.join(' · ')}</div> : null;
 }
 
+/** Cards the reader opened, by `toolUseId`: a card unmounts when the
+ *  transcript re-folds or scrolls away, and an opened one must come back open. */
+const openCards = new Set<string>();
+
+/** «1/5 · 12:12 · тихо 0:40» — the folded card's one run of counters: plan and
+ *  clock only; calls, tokens and the model wait in the opened card's «кто». */
+function FoldMeta({ agent, now }: { agent?: Subagent; now: number }) {
+  if (!agent) return null;
+  const end = agent.status === 'running' ? now : (agent.endedAt ?? now);
+  const quiet = quietFor(agent, now);
+  const plan = agent.status === 'running' && agent.plan && agent.plan.total > 0 ? `${agent.plan.done}/${agent.plan.total} · ` : '';
+  return (
+    <span className="sa-meta">
+      {plan}
+      {fmtClock(end - agent.startedAt)}
+      {quiet !== undefined && <span className="sa-quiet"> · тихо {fmtClock(quiet)}</span>}
+    </span>
+  );
+}
+
+/**
+ * One sub-agent under the paragraph that launched it. Folded to one line by
+ * default (01.12.2026, by request: «одной строкой, можно расхлопнуть»): mark,
+ * task, the step it is on, plan and clock. A click opens the full card — who
+ * and on what model, the last steps, the plan bar, the report, Транскрипт and
+ * Остановить.
+ */
 function SubagentCard({ call, api }: { call: SubagentCall; api: SubagentsApi }) {
   const live = call.toolUseId ? api.live.get(call.toolUseId) : undefined;
   const notice = call.toolUseId ? api.notices.get(call.toolUseId) : undefined;
@@ -247,11 +270,15 @@ function SubagentCard({ call, api }: { call: SubagentCall; api: SubagentsApi }) 
   // out with the run. Nothing to claim either way.
   const status: SubagentStatus | undefined = live?.status ?? notice?.status ?? (notice?.async && api.runAlive ? 'running' : undefined);
   const summary = live?.summary ?? notice?.summary;
+  const [unfolded, setUnfolded] = useState(() => !!call.toolUseId && openCards.has(call.toolUseId));
   const [open, setOpen] = useState(false);
   const now = useNow(status === 'running');
-  const title = `${live?.kind ?? call.kind} · ${live?.description || call.description}`;
+  const desc = live?.description || call.description;
+  const kind = live?.kind ?? call.kind;
+  const title = `${kind} · ${desc}`;
   const model = modelName(live?.model);
   const hasSteps = !!(live?.steps?.length || (live?.lastAction && live.recent?.length));
+  const nowStep = status === 'running' && live?.lastAction ? humanAction(live.lastAction) : undefined;
   const ref = useRef<HTMLDivElement>(null);
   const report = api.onCardView;
   useEffect(() => {
@@ -268,47 +295,71 @@ function SubagentCard({ call, api }: { call: SubagentCall; api: SubagentsApi }) 
       report(id, undefined);
     };
   }, [call.toolUseId, report]);
+  const toggle = () => {
+    const next = !unfolded;
+    if (call.toolUseId) {
+      if (next) openCards.add(call.toolUseId);
+      else openCards.delete(call.toolUseId);
+    }
+    setUnfolded(next);
+  };
   return (
-    <div ref={ref} className={`sa-card ${status ?? 'unknown'}`}>
-      <div className="sa-head">
+    <div ref={ref} className={`sa-card ${status ?? 'unknown'} sa-fold${unfolded ? ' open' : ''}`}>
+      <button
+        type="button"
+        className="sa-head sa-fold-head"
+        onClick={toggle}
+        aria-expanded={unfolded}
+        title={[kind, model].filter(Boolean).join(' · ') || undefined}
+      >
         <StatusMark status={status} />
-        <span className="sa-desc">{live?.description || call.description}</span>
-        <Meta agent={live} now={now} />
-      </div>
-      <WhoLine kind={live?.kind ?? call.kind} model={model} />
-      {open && live ? (
-        <Steps agent={live} />
-      ) : (
-        status === 'running' &&
-        live &&
-        (live.recent?.length || live.lastAction) && (
-          // The last few steps, oldest faint — it is visibly moving, or visibly not.
-          <Trail
-            steps={[...(live.recent?.slice(-2) ?? []), ...(live.lastAction ? [live.lastAction] : [])].map(humanAction)}
-            live={!!live.lastAction}
-          />
-        )
+        <span className="sa-desc">{desc}</span>
+        {!unfolded && nowStep && (
+          <span className="sa-fold-now" title={nowStep.detail}>
+            {nowStep.text}
+          </span>
+        )}
+        <FoldMeta agent={live} now={now} />
+        <CaretDown size={14} className="sa-chev" aria-hidden />
+      </button>
+      {unfolded && (
+        <div className="sa-fold-body">
+          <WhoLine kind={kind} model={model} extra={costOf(live)} />
+          {open && live ? (
+            <Steps agent={live} />
+          ) : (
+            status === 'running' &&
+            live &&
+            (live.recent?.length || live.lastAction) && (
+              // The last few steps, oldest faint — it is visibly moving, or visibly not.
+              <Trail
+                steps={[...(live.recent?.slice(-2) ?? []), ...(live.lastAction ? [live.lastAction] : [])].map(humanAction)}
+                live={!!live.lastAction}
+              />
+            )
+          )}
+          {status === 'running' && live?.plan && <PlanLine plan={live.plan} />}
+          {summary && status !== 'running' && <div className={`sa-summary${open ? ' open' : ''}`}>{summary}</div>}
+          <div className="sa-actions">
+            {(hasSteps || (summary && status !== 'running')) && (
+              <button type="button" className="sa-link" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+                {open ? 'Свернуть' : status === 'running' ? 'Ход работы' : 'Подробнее'}
+              </button>
+            )}
+            {call.toolUseId && (
+              <button type="button" className="sa-link" onClick={() => api.open({ toolUseId: call.toolUseId, id: live?.id, title })}>
+                Транскрипт
+              </button>
+            )}
+            {status === 'running' && live && api.stop && (
+              <button type="button" className="sa-link danger" onClick={async () => { if (await confirmStop(`Остановить «${desc}»? Продолжить его потом не получится.`)) api.stop!(live.id); }}>
+                Остановить
+              </button>
+            )}
+            {status && status !== 'running' && <span className="sa-word">{STATUS_WORD[status]}</span>}
+          </div>
+        </div>
       )}
-      {status === 'running' && live?.plan && <PlanLine plan={live.plan} />}
-      {summary && status !== 'running' && <div className={`sa-summary${open ? ' open' : ''}`}>{summary}</div>}
-      <div className="sa-actions">
-        {(hasSteps || (summary && status !== 'running')) && (
-          <button type="button" className="sa-link" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
-            {open ? 'Свернуть' : status === 'running' ? 'Ход работы' : 'Подробнее'}
-          </button>
-        )}
-        {call.toolUseId && (
-          <button type="button" className="sa-link" onClick={() => api.open({ toolUseId: call.toolUseId, id: live?.id, title })}>
-            Транскрипт
-          </button>
-        )}
-        {status === 'running' && live && api.stop && (
-          <button type="button" className="sa-link danger" onClick={async () => { if (await confirmStop(`Остановить «${live.description || call.description}»? Продолжить его потом не получится.`)) api.stop!(live.id); }}>
-            Остановить
-          </button>
-        )}
-        {status && status !== 'running' && <span className="sa-word">{STATUS_WORD[status]}</span>}
-      </div>
     </div>
   );
 }
@@ -438,16 +489,13 @@ function PanelRowView({ row, api, now }: { row: PanelRow; api: SubagentsApi | nu
           aria-expanded={expandable ? open : undefined}
           disabled={!expandable}
         >
-          {row.kind && <span className="sa-kind">{row.kind}</span>}
-          <span className="sa-desc">{row.label}</span>
+          <span className="sa-desc" title={[row.kind, model, row.label].filter(Boolean).join(' · ')}>{row.label}</span>
           {idsOf(row).length > 1 && <span className="sa-count">× {idsOf(row).length}</span>}
           {row.owner && <span className="sa-owner" title={`Запустил: ${row.owner}`}>{row.owner}</span>}
           {running && rowStep && !open && <span className="sa-row-now" title={rowStep.detail}>{rowStep.text}</span>}
         </button>
         <span className="sa-meta">
           {a?.plan && a.plan.total > 0 && <span className="plan-row-count" title="Шаги плана">{a.plan.done}/{a.plan.total} · </span>}
-          {model ? `${model} · ` : ''}
-          {a?.tokens ? `${fmtTokens(a.tokens)} · ` : ''}
           {fmtClock(end - row.since)}
           {quiet !== undefined && <span className="sa-quiet"> · тихо {fmtClock(quiet)}</span>}
         </span>
@@ -466,6 +514,7 @@ function PanelRowView({ row, api, now }: { row: PanelRow; api: SubagentsApi | nu
       </div>
       {open && a && (
         <div className="sa-row-more">
+          <WhoLine kind={row.kind} model={model} extra={costOf(a)} />
           <Steps agent={a} />
           {a.summary && !running && <div className="sa-summary open">{a.summary}</div>}
         </div>
@@ -474,7 +523,13 @@ function PanelRowView({ row, api, now }: { row: PanelRow; api: SubagentsApi | nu
   );
 }
 
+/** The panel's fold, for the whole page: the panel remounts with every
+ *  session switch, and the reader's choice should not reset each time. */
+let panelOpen = false;
+
 /**
+ * Folded to one line by default (01.12.2026, by request: the open list of a
+ * dozen rows duplicated the cards above it) — «В фоне · 3 · готово 6 ▾».
  * Over the composer: the helpers of this turn whose card is not on screen — what still runs (sub-agents
  * and other background tasks, each with its clock and a Stop) and what has
  * finished since the person last spoke (a mark, how long it took, its report
@@ -483,30 +538,61 @@ function PanelRowView({ row, api, now }: { row: PanelRow; api: SubagentsApi | nu
 export function SubagentPanel({ rows }: { rows: PanelRow[] }) {
   const api = useContext(SubagentsContext);
   const running = rows.filter((r) => (r.agent?.status ?? 'running') === 'running');
-  const now = useNow(running.length > 0);
+  const [open, setOpenState] = useState(panelOpen);
+  const setOpen = (v: boolean) => {
+    panelOpen = v;
+    setOpenState(v);
+  };
+  const now = useNow(open && running.length > 0);
   if (!rows.length) return null;
   const runningIds = running.flatMap(idsOf);
   const title = running.length ? `В фоне · ${runningIds.length}` : 'Помощники';
-  const done = rows.length - running.length;
+  // Folded, the head is all the reader sees: a failure must not hide in «готово».
+  const statusOf = (r: PanelRow): SubagentStatus => r.agent?.status ?? 'running';
+  const failed = rows.filter((r) => statusOf(r) === 'failed').length;
+  const stopped = rows.filter((r) => statusOf(r) === 'stopped').length;
+  const done = rows.length - running.length - failed - stopped;
+  const tally = [
+    running.length > 0 && done > 0 ? `готово ${done}` : '',
+    failed > 0 ? `ошибка ${failed}` : '',
+    stopped > 0 ? `остановлено ${stopped}` : '',
+  ].filter(Boolean);
   return (
-    <div className="sa-panel" role="region" aria-label={title}>
+    <div className={`sa-panel${open ? ' open' : ''}`} role="region" aria-label={title}>
       <div className="sa-panel-head">
-        {running.length > 0 ? <span className="sa-mark running" aria-hidden /> : <Check size={12} className="sa-mark done" aria-hidden />}
-        <span>
-          {title}
-          {running.length > 0 && done > 0 ? ` · готово ${done}` : ''}
-        </span>
-        {api?.stop && running.length > 1 && (
+        <button type="button" className="sa-panel-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>
+          {running.length > 0 ? (
+            <span className="sa-mark running" aria-hidden />
+          ) : failed > 0 ? (
+            <X size={12} className="sa-mark failed" aria-hidden />
+          ) : (
+            <Check size={12} className="sa-mark done" aria-hidden />
+          )}
+          <span className="sa-panel-title">
+            {title}
+            {tally.length > 0 && ' · '}
+            {tally.map((t, i) => (
+              <span key={t} className={t.startsWith('ошибка') ? 'sa-panel-failed' : undefined}>
+                {i > 0 ? ' · ' : ''}
+                {t}
+              </span>
+            ))}
+          </span>
+          <CaretDown size={14} className="sa-chev" aria-hidden />
+        </button>
+        {open && api?.stop && running.length > 1 && (
           <button type="button" className="sa-link danger" onClick={async () => { if (await confirmStop(`Остановить все фоновые задачи (${runningIds.length})?`)) runningIds.forEach((id) => api.stop!(id)); }}>
             Остановить все
           </button>
         )}
       </div>
-      <ul className="sa-rows">
-        {rows.map((r) => (
-          <PanelRowView key={r.id} row={r} api={api} now={now} />
-        ))}
-      </ul>
+      {open && (
+        <ul className="sa-rows">
+          {rows.map((r) => (
+            <PanelRowView key={r.id} row={r} api={api} now={now} />
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

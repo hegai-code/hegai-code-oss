@@ -8,12 +8,16 @@ import CCRemoteKit
 struct HubServerSheet: View {
     @Environment(AppSettings.self) private var settings
     @Environment(CentralClient.self) private var client
+    @Environment(Router.self) private var router
     @Environment(\.dismiss) private var dismiss
 
     @State private var draft = ""
     @State private var scanning = false
     @State private var connecting = false
     @State private var failure: String?
+    /// The running attempt: «Отмена» and swipe-down cancel it, so a probe that
+    /// finishes after the sheet is gone cannot switch the hub behind the user's back.
+    @State private var connectTask: Task<Void, Never>?
 
     /// What the field parses to (`HubLink` accepts a bare host, a link or the hub's QR text).
     private var parsedHub: String? { HubLink.parse(draft) }
@@ -23,7 +27,7 @@ struct HubServerSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.s4) {
-                    Text("Введите адрес своего сервера Hegai Code или отсканируйте QR-код, который показывает ваш хаб.")
+                    Text("Введите адрес своего сервера Hegai Code или отсканируйте QR-код, который показывает ваш сервер.")
                         .font(SettingsStyle.body).foregroundStyle(Theme.textMuted)
                     VStack(spacing: 0) {
                         TextField("Адрес сервера, например code.example.com", text: $draft)
@@ -50,7 +54,8 @@ struct HubServerSheet: View {
                     ActionButton("Сканировать QR-код", systemImage: "qrcode.viewfinder", kind: .quiet, wide: true,
                                  enabled: !connecting) { scanning = true }
                     ActionButton("Подключиться", wide: true, enabled: parsedHub != nil && !connecting) {
-                        Task { await connect() }
+                        connectTask?.cancel()
+                        connectTask = Task { await connect() }
                     }
                     if connecting { HStack { Spacer(); ProgressView(); Spacer() } }
                 }
@@ -61,14 +66,28 @@ struct HubServerSheet: View {
             .background(Theme.settingsBackground)
             .navigationTitle("Свой сервер").inlineTitle()
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { connectTask?.cancel(); dismiss() } }
             }
         }
+        .onDisappear { connectTask?.cancel() }
         .fullScreenCover(isPresented: $scanning) {
             QRScannerScreen(accept: { HubLink.parse($0) != nil },
                             hint: "Наведите камеру на QR-код вашего сервера Hegai Code",
                             onCode: { text in
                                 scanning = false
+                                // QR входа по телефону (`/pair#p=…`): не адрес для поля, а вход —
+                                // уводим в экран «Войти по QR-коду» с подтверждением.
+                                if let t = HubLink.parseTarget(text), let pair = t.pair {
+                                    let start = PairingStart.link(
+                                        hub: t.hub, secret: pair,
+                                        alongside: settings.isConfigured && !HegaiAuth.sameHub(settings.hubURL, t.hub)
+                                            ? HubSwitchPlan.label(settings.hubURL) : nil)
+                                    let router = router
+                                    dismiss()
+                                    // Полноэкранный показ с корня — когда этот лист уже ушёл.
+                                    Task { try? await Task.sleep(for: .milliseconds(600)); router.pendingPairing = start }
+                                    return
+                                }
                                 if let hub = HubLink.parse(text) { draft = HegaiAuth.apiBase(hubURL: hub)?.absoluteString ?? HubSwitchPlan.label(hub) }
                                 failure = nil
                             }, onCancel: { scanning = false })
@@ -86,6 +105,7 @@ struct HubServerSheet: View {
         connecting = true
         let reason = await HubSwitcher.connect(plan, settings: settings, client: client)
         connecting = false
+        if Task.isCancelled { return }
         if let reason { failure = reason; Haptics.rigid(); return }
         dismiss()
     }

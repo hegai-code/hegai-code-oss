@@ -262,6 +262,7 @@ export function SidePanel({
         onAddColumn={onAddColumn}
         onNewChatIn={newChatIn}
         showMachines={false}
+        rpc={c.rpc}
         query={query}
       />
 

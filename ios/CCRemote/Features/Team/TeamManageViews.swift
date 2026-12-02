@@ -58,7 +58,7 @@ struct TeamPeopleView: View {
             TeamField(placeholder: "email@example.com", text: $inviteEmail, kind: .email)
             HStack(spacing: Theme.s2) {
                 ForEach(["member", "manager"], id: \.self) { role in
-                    FolderChip(title: role, active: inviteRole == role) { inviteRole = role }
+                    FolderChip(title: WorkspaceRoleLabel.text(role), active: inviteRole == role) { inviteRole = role }
                 }
                 Spacer()
             }
@@ -119,7 +119,7 @@ struct TeamPeopleView: View {
             if loading && members.isEmpty {
                 ProgressView().controlSize(.small)
             } else if members.isEmpty {
-                Text("Хаб не вернул участников.")
+                Text("Не удалось загрузить участников. Потяните вниз, чтобы обновить.")
                     .font(.ui(Theme.sizeMeta)).foregroundStyle(Theme.textFaint)
             }
             ForEach(members) { member in
@@ -173,7 +173,7 @@ struct TeamPeopleView: View {
             if canManage, !member.isOwner {
                 HStack(spacing: Theme.s2) {
                     ForEach(["member", "manager"], id: \.self) { role in
-                        FolderChip(title: role, active: member.role == role) {
+                        FolderChip(title: WorkspaceRoleLabel.text(role), active: member.role == role) {
                             Task { await setRole(member, to: role) }
                         }
                     }
@@ -181,7 +181,7 @@ struct TeamPeopleView: View {
                 }
                 .padding(.leading, Theme.avatarCard + Theme.s3)
             } else {
-                Chip(text: member.role, mono: false)
+                Chip(text: WorkspaceRoleLabel.text(member.role), mono: false)
                     .padding(.leading, Theme.avatarCard + Theme.s3)
             }
         }

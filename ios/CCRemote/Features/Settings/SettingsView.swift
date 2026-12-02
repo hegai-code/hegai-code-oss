@@ -24,6 +24,7 @@ struct SettingsView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(CentralClient.self) private var client
     @Environment(HegaiAuth.self) private var auth
+    @Environment(Router.self) private var router
 
     @State private var draftURL = ""
     @State private var draftToken = ""
@@ -57,6 +58,9 @@ struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.s5) {
                 if onboarding { welcome; AccountDeletionStatusView() }
+                // Servers already signed in to: after «Добавить сервер» (or after the last
+                // sign-out on one of several) the way back is one tap.
+                if onboarding, !settings.profiles.isEmpty { ServerProfilesSection(showsAdd: false) }
 
                 if onboarding || page == .account {
                     section("Аккаунт") {
@@ -67,11 +71,13 @@ struct SettingsView: View {
                         }
                         rowDivider
                         if onboarding || client.viewer == nil {
+                            qrSignIn
+                            rowDivider
                             serverRow
                             rowDivider
                             signInButton
                         } else {
-                            DisclosureGroup("Войти в другой аккаунт", isExpanded: $showSignInOptions) {
+                            DisclosureGroup("Добавить другой аккаунт", isExpanded: $showSignInOptions) {
                                 if showSignInOptions { signInButton }
                             }.font(SettingsStyle.body).tint(Theme.text).padding(Theme.s3)
                         }
@@ -121,12 +127,12 @@ struct SettingsView: View {
                         }
                     }
 
-                    if client.authWarning {
+                    if client.authRejected {
                         HStack(alignment: .top, spacing: Theme.s2) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.system(size: 13))  // бокс глифа
                                 .foregroundStyle(Theme.orangeText)
-                            Text("Не удалось авторизоваться — проверьте адрес и токен.")
+                            Text("Сервер не принимает вход. Попробуйте войти заново.")
                                 .font(SettingsStyle.body).foregroundStyle(Theme.textMuted)
                         }
                         .padding(Theme.s3)
@@ -211,10 +217,10 @@ struct SettingsView: View {
 
                 }
                 if onboarding || page == .advanced {
-                    section("Хаб") {
+                    section("Сервер") {
                         Button { withAnimation(Theme.easeFast) { showAdvanced.toggle() } } label: {
                             HStack {
-                                Text("Другой хаб / токен")
+                                Text("Свой сервер / токен")
                                     .font(SettingsStyle.body).foregroundStyle(Theme.text)
                                 Spacer()
                                 Image(systemName: showAdvanced ? "chevron.down" : "chevron.right")
@@ -313,6 +319,8 @@ struct SettingsView: View {
             draftURL = hub
             draftToken = settings.token
         }
+        // Another profile on the same server changes the session, not the address.
+        .onChange(of: settings.token) { _, token in draftToken = token }
         .sheet(isPresented: $showServerSheet) { HubServerSheet() }
         .sheet(isPresented: $showAccountDeletion) { AccountDeletionView() }
         .sheet(isPresented: $showTelegram) { TelegramSignInSheet() }
@@ -386,6 +394,23 @@ struct SettingsView: View {
 
     private var isDefaultHub: Bool { HegaiAuth.sameHub(settings.hubURL, AppSettings.defaultHubURL) }
 
+    /// «Войти по QR-коду» — главный вход с телефона: QR показывает компьютер,
+    /// где человек уже вошёл (docs/PHONE-PAIRING.md). Не зависит от хаба и его
+    /// публичной настройки: адрес сервера едет в самом QR.
+    private var qrSignIn: some View {
+        VStack(spacing: Theme.s2) {
+            ActionButton("Войти по QR-коду", systemImage: "qrcode.viewfinder", wide: true) {
+                router.pendingPairing = .scan
+            }
+            .accessibilityIdentifier("settings.signInQR")
+            ActionButton("Ввести код", kind: .quiet, wide: true) {
+                router.pendingPairing = .code
+            }
+            .accessibilityIdentifier("settings.signInCode")
+        }
+        .padding(Theme.s3)
+    }
+
     /// Строка «Сервер: host» на экране входа: куда войдёт кнопка ниже, и дверь
     /// к «своему серверу» (`HubServerSheet`) без раскрытия служебных полей.
     private var serverRow: some View {
@@ -409,7 +434,7 @@ struct SettingsView: View {
             } label: {
                 HStack(spacing: Theme.s2) {
                     if auth.signingIn { ProgressView().controlSize(.small).tint(Theme.onAction) }
-                    Text(client.viewer == nil ? (hubConfig?.usesHubSignInPage == true ? "Войти" : "Войти через Google") : "Сменить аккаунт")
+                    Text(client.viewer == nil ? (hubConfig?.usesHubSignInPage == true ? "Войти" : "Войти через Google") : "Добавить аккаунт")
                         .font(SettingsStyle.heading)
                 }
                 .foregroundStyle(Theme.onAction)
@@ -436,15 +461,12 @@ struct SettingsView: View {
                 .padding(.horizontal, Theme.s3).padding(.bottom, Theme.s3)
             }
             if !ownPage || hubConfig?.auth.apple == true {
-                AppleSignInView { session in
-                    SignOutCleanup.retire(hubURL: settings.hubURL, token: settings.token,
-                                          replacingWith: session, client: client)
-                    TelegramSignInMemo.forget()
-                    settings.workspaceId = ""
-                    settings.token = session
-                    draftToken = session
-                    client.connect(endpoint: settings.hubURL, token: session)
-                    Haptics.success()
+                AppleSignInView { session, issuer in
+                    // Signing in while signed in elsewhere ADDS a server profile.
+                    Task {
+                        await ProfileSwitcher.adopt(session: session, hub: issuer, settings: settings, client: client)
+                        draftToken = settings.token
+                    }
                 }
                 .padding(.horizontal, Theme.s3).padding(.bottom, Theme.s3)
             }
@@ -472,38 +494,29 @@ struct SettingsView: View {
         // another hub is not used, and a session that lands after the hub was
         // switched is dropped rather than stored against the new one.
         let hub = settings.hubURL
+        // Another sign-in (QR pairing) may land while this one is open: its
+        // session must not be replaced by this late answer.
+        let expectedToken = settings.token
         let config: HubPublicConfig?
         if let known = hubConfig, hubConfigHub == hub { config = known } else { config = await HubPublicConfig.fetch(hubURL: hub) }
         guard let session = await auth.signIn(hubURL: hub,
                                               hubPage: config?.usesHubSignInPage == true) else { return }
-        guard settings.hubURL == hub else {
+        guard settings.hubURL == hub, settings.token == expectedToken else {
             // Not stored for the new hub — and not left alive on the old one.
             CentralClient.revoke(session: session, at: hub)
             return
         }
-        // Another account now: whatever «вы вошли через Telegram» was waiting
-        // to say is not about it.
-        SignOutCleanup.retire(hubURL: hub, token: settings.token, replacingWith: session, client: client)
-        TelegramSignInMemo.forget()
-        settings.workspaceId = ""
-        settings.token = session
-        draftToken = session
-        client.connect(endpoint: settings.hubURL, token: session,
-                       workspaceId: settings.workspaceId.isEmpty ? nil : settings.workspaceId)
-        Haptics.success()
+        // Another profile: its own namespace starts clean, so whatever «вы вошли
+        // через Telegram» was waiting to say stays with the profile it was about.
+        await ProfileSwitcher.adopt(session: session, hub: hub, settings: settings, client: client)
+        draftToken = settings.token
     }
 
     private func signOut() {
-        // End the session on the hub too (it used to live on for 90 days after
-        // «Выйти»), then forget it here. Signing out does not wait for the hub:
-        // a person who asked to leave is not held on screen by a bad network.
-        SignOutCleanup.run(hubURL: settings.hubURL, token: settings.token)
-        client.disconnect()
-        TelegramSignInMemo.forget()
-        settings.token = ""
-        settings.workspaceId = ""
-        draftToken = ""
-        Haptics.rigid()
+        Task {
+            await ProfileSwitcher.signOutActive(settings: settings, client: client)
+            draftToken = settings.token
+        }
     }
 
     /// Что телефон скачал и сколько это весит. Обход идёт сам; строка есть,
@@ -607,6 +620,12 @@ struct SettingsView: View {
                     .font(SettingsStyle.heading).foregroundStyle(Theme.text)
                 if let email = viewer.email {
                     Text(email)
+                        .font(SettingsStyle.caption).foregroundStyle(Theme.drawerSecondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                // With several servers the row says which one this account is on.
+                if settings.profiles.profiles.count > 1 {
+                    Text(HubSwitchPlan.label(settings.hubURL))
                         .font(SettingsStyle.caption).foregroundStyle(Theme.drawerSecondary)
                         .lineLimit(1).truncationMode(.middle)
                 }

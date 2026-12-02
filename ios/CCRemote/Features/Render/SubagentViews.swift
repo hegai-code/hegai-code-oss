@@ -142,10 +142,42 @@ struct SubagentCards: View {
     }
 }
 
+/// Что читатель раскрыл: карточка помощника под абзацем размонтируется, когда
+/// `LazyVStack` её переиспользует или лента пересобирается, и `@State` сбрасывался
+/// бы. Раскрытые карточки помним по `toolUseId`, панель «В фоне» — одним флагом на
+/// всё приложение (смена сессии пересоздаёт панель; выбор читателя не сбрасывается).
+@MainActor
+enum SubagentFold {
+    static var openCards = Set<String>()
+    static var panelOpen = false
+}
+
+/// Шеврон свёрнутой строки: вниз, раскрытая — вверх.
+private struct FoldChevron: View {
+    let open: Bool
+    var body: some View {
+        Image(systemName: "chevron.down")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(Theme.textFaint)
+            .rotationEffect(.degrees(open ? 180 : 0))
+            .accessibilityHidden(true)
+    }
+}
+
+/// Помощник под абзацем — по умолчанию одна строка (01.12.2026, просьба владельца):
+/// метка · задача · текущий шаг бледным · «2/5 · м:сс» · шеврон. Нажатие раскрывает
+/// прежнюю карточку: кто · модель · вызовы · токены, шаги, план, отчёт, действия.
 struct SubagentCard: View {
     let call: SubagentCall
     let api: SubagentsContext
     @State private var expanded = false
+    @State private var unfolded: Bool
+
+    init(call: SubagentCall, api: SubagentsContext) {
+        self.call = call
+        self.api = api
+        _unfolded = State(initialValue: call.toolUseId.map { SubagentFold.openCards.contains($0) } ?? false)
+    }
 
     private var live: Subagent? { call.toolUseId.flatMap { api.live[$0] } }
     private var notice: AgentNotice? { call.toolUseId.flatMap { api.notices[$0] } }
@@ -163,6 +195,11 @@ struct SubagentCard: View {
     private var modelName: String? {
         ModelLabel.explicit(live?.model).map { ModelLabel.name(models: [], model: $0) }
     }
+    /// Текущий шаг словами — только у работающего.
+    private var nowStep: String? {
+        guard status == .running, let action = live?.lastAction, !action.isEmpty else { return nil }
+        return StepText.action(action).text
+    }
 
     /// Два прошлых шага и текущий — словами (`StepText.action`).
     private func runningSteps(_ agent: Subagent) -> [Step] {
@@ -171,27 +208,70 @@ struct SubagentCard: View {
         return raw.map { StepText.action($0) }
     }
 
+    private func toggle() {
+        let next = !unfolded
+        if let id = call.toolUseId {
+            if next { SubagentFold.openCards.insert(id) } else { SubagentFold.openCards.remove(id) }
+        }
+        withAnimation(.easeInOut(duration: 0.18)) { unfolded = next }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: Theme.s2) {
-                SubagentStatusMark(status: status).alignmentGuide(.firstTextBaseline) { $0.height }
-                Text(task)
-                    .font(.ui(Theme.sizeSmall, weight: .semibold))
-                    .foregroundStyle(Theme.text)
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            // «Explore · Sonnet 5.5» — кто и на какой модели, одной тихой строкой.
-            WhoLine(kind: kind, model: modelName)
-            if let live {
-                if status == .running {
-                    SecondClock { now in
-                        metaText(live, now: now)
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: toggle) {
+                HStack(spacing: Theme.s2) {
+                    SubagentStatusMark(status: status)
+                    Text(task)
+                        .font(.ui(Theme.sizeSmall, weight: .semibold))
+                        .foregroundStyle(Theme.text)
+                        .lineLimit(1)
+                        .layoutPriority(2)
+                    if !unfolded, let nowStep {
+                        // Первым усекается шаг: задача и часы важнее.
+                        Text(nowStep)
+                            .font(.ui(Theme.sizeMicro))
+                            .foregroundStyle(Theme.textFaint)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(0)
                     }
-                } else {
-                    metaText(live, now: Date())
+                    Spacer(minLength: 0)
+                    if let live {
+                        Group {
+                            if status == .running {
+                                SecondClock { now in foldMeta(live, now: now) }
+                            } else {
+                                foldMeta(live, now: Date())
+                            }
+                        }
+                        .fixedSize()
+                        .layoutPriority(3)
+                    }
+                    FoldChevron(open: unfolded)
                 }
+                .padding(.vertical, 10)
+                .frame(minHeight: Theme.tapTarget)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Помощник \(kind): \(task)\(status.map { ", \($0.word)" } ?? "")")
+            .accessibilityValue(unfolded ? "развёрнуто" : "свёрнуто")
+            .accessibilityHint(unfolded ? "Свернуть" : "Развернуть")
+            .accessibilityIdentifier("subagent.fold")
+
+            if unfolded { details.padding(.bottom, 12) }
+        }
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card(radius: Theme.radiusMd)
+        .accessibilityElement(children: .contain)
+    }
+
+    /// Прежняя карточка: кто, шаги, план, отчёт, действия.
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            // «Explore · Sonnet 5.5 · 12 вызовов · 41k токенов».
+            WhoLine(kind: kind, model: modelName, extra: SubagentFormat.cost(live))
             if status == .running, let live {
                 // Последние шаги словами на тонкой линии: текущий — с пульсом,
                 // без «сейчас:». Видно, что он движется (или что нет).
@@ -215,23 +295,19 @@ struct SubagentCard: View {
             }
             actions
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .padding(.bottom, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .card(radius: Theme.radiusMd)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Помощник \(kind): \(task)\(status.map { ", \($0.word)" } ?? "")")
     }
 
-    private func metaText(_ agent: Subagent, now: Date) -> some View {
+    /// «2/5 · 1:23 · тихо 0:40» — свёрнутая строка: план (пока работает) и часы;
+    /// вызовы, токены и модель ждут в раскрытой карточке.
+    private func foldMeta(_ agent: Subagent, now: Date) -> some View {
         let ms = now.timeIntervalSince1970 * 1000
-        return (Text(SubagentFormat.meta(agent, nowMs: ms)).foregroundStyle(Theme.textFaint)
+        let end = agent.status == .running ? ms : (agent.endedAt ?? ms)
+        let plan = agent.status == .running ? agent.plan.flatMap { $0.total > 0 ? "\($0.count) · " : nil } ?? "" : ""
+        return (Text(plan + SubagentFormat.clock(ms: end - agent.startedAt)).foregroundStyle(Theme.textFaint)
                 + quietText(agent, nowMs: ms))
             .font(.ui(Theme.sizeMicro))
             .monospacedDigit()
             .lineLimit(1)
-            .padding(.leading, 16)
     }
 
     @ViewBuilder private var actions: some View {
@@ -282,28 +358,58 @@ struct SubagentLink: View {
 
 /// Над полем ввода: что ещё работает — помощники и другие фоновые задачи,
 /// у каждой свои часы и «Стоп». Заменяет строку «в фоне: …» (веб `SubagentPanel`).
+/// Свёрнута в одну строку «В фоне · 3 · готово 6 ▾» (01.12.2026): сбои отдельно и
+/// красным, остановленные — отдельно, чтобы не прятаться в «готово».
 struct SubagentPanel: View {
     let rows: [SubagentPanelRow]
     @Environment(\.subagents) private var api
+    @State private var open = SubagentFold.panelOpen
+
+    private func status(_ row: SubagentPanelRow) -> SubagentStatus { row.agent?.status ?? .running }
 
     var body: some View {
-        SecondClock { tick in
-            let now = tick.timeIntervalSince1970 * 1000
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: Theme.s2) {
-                    SubagentStatusMark(status: .running)
-                    Text("В фоне · \(rows.reduce(0) { $0 + $1.ids.count })")
-                        .font(.ui(Theme.sizeMeta, weight: .semibold))
-                        .foregroundStyle(Theme.text)
-                    Spacer(minLength: 0)
-                    if let stop = api?.stop, rows.count > 1 {
-                        SubagentLink(title: "Остановить все", danger: true) { rows.flatMap(\.ids).forEach(stop) }
-                            .accessibilityIdentifier("subagents.stopAll")
+        let running = rows.filter { status($0) == .running }
+        let failed = rows.filter { status($0) == .failed }.count
+        let stopped = rows.filter { status($0) == .stopped }.count
+        let done = rows.count - running.count - failed - stopped
+        let runningIds = running.flatMap(\.ids)
+        let title = running.isEmpty ? "Помощники" : "В фоне · \(runningIds.count)"
+        let mark: SubagentStatus = running.isEmpty ? (failed > 0 ? .failed : .completed) : .running
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Theme.s2) {
+                Button {
+                    SubagentFold.panelOpen = !open
+                    withAnimation(.easeInOut(duration: 0.18)) { open.toggle() }
+                } label: {
+                    HStack(spacing: Theme.s2) {
+                        SubagentStatusMark(status: mark)
+                        headText(title: title, done: running.isEmpty ? 0 : done, failed: failed, stopped: stopped)
+                            .font(.ui(Theme.sizeMeta, weight: .semibold))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        FoldChevron(open: open)
                     }
+                    .frame(minHeight: Theme.tapTarget)
+                    .contentShape(Rectangle())
                 }
-                .frame(minHeight: 28)
-                ForEach(rows) { row in
-                    rowView(row, now: now)
+                .buttonStyle(.plain)
+                .accessibilityValue(open ? "развёрнуто" : "свёрнуто")
+                .accessibilityHint(open ? "Свернуть" : "Развернуть")
+                .accessibilityIdentifier("subagents.fold")
+                if open, let stop = api?.stop, running.count > 1 {
+                    SubagentLink(title: "Остановить все", danger: true) { runningIds.forEach(stop) }
+                        .accessibilityIdentifier("subagents.stopAll")
+                }
+            }
+            if open {
+                // Секундные часы — только у раскрытой панели.
+                SecondClock { tick in
+                    let now = tick.timeIntervalSince1970 * 1000
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(rows) { row in
+                            SubagentPanelRowView(row: row, api: api, now: now)
+                        }
+                    }
                 }
             }
         }
@@ -314,46 +420,86 @@ struct SubagentPanel: View {
         .accessibilityIdentifier("chat.background")
     }
 
-    private func rowView(_ row: SubagentPanelRow, now: Double) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.s2) {
-            // Задача — первой строкой: на 393pt тип помощника и счётчики
-            // выдавливали её из ряда целиком. Тип и «что сейчас» — второй.
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: Theme.s1) {
-                    Text(row.label).font(.ui(Theme.sizeMeta)).foregroundStyle(Theme.text).lineLimit(1)
-                    if row.ids.count > 1 {
-                        Text("× \(row.ids.count)").font(.ui(Theme.sizeMeta)).foregroundStyle(Theme.textMuted).fixedSize()
+    /// «В фоне · 3 · готово 6 · ошибка 1 · остановлено 2»; ошибка — красным.
+    private func headText(title: String, done: Int, failed: Int, stopped: Int) -> Text {
+        var text = Text(title).foregroundStyle(Theme.text)
+        if done > 0 { text = text + Text(" · готово \(done)").foregroundStyle(Theme.textMuted) }
+        if failed > 0 { text = text + Text(" · ошибка \(failed)").foregroundStyle(Theme.negative) }
+        if stopped > 0 { text = text + Text(" · остановлено \(stopped)").foregroundStyle(Theme.textMuted) }
+        return text
+    }
+}
+
+/// Строка панели: задача, владелец, текущий шаг, «2/5 · м:сс», Открыть/Стоп. Вид
+/// помощника, модель и цена — в раскрытой части (нажатие на задачу).
+private struct SubagentPanelRowView: View {
+    let row: SubagentPanelRow
+    let api: SubagentsContext?
+    let now: Double
+    @State private var more = false
+
+    private var expandable: Bool { row.kind != nil || row.agent != nil }
+
+    /// A finished helper's clock stops at its end, not at «now».
+    private func rowEnd(_ row: SubagentPanelRow) -> Double {
+        (row.agent?.status ?? .running) == .running ? now : (row.agent?.endedAt ?? now)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.s2) {
+                // Задача — первой строкой: на 393pt счётчики выдавливали её из ряда целиком.
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { more.toggle() }
+                } label: {
+                    label
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!expandable)
+                .accessibilityValue(expandable ? (more ? "развёрнуто" : "свёрнуто") : "")
+                (Text(SubagentFormat.clock(ms: rowEnd(row) - row.since)) + quietText(row.agent, nowMs: now))
+                    .fixedSize()
+                if let open = api?.open, row.toolUseId != nil || row.agent != nil {
+                    SubagentLink(title: "Открыть") {
+                        open(SubagentTarget(toolUseId: row.toolUseId, agentId: row.agent?.id,
+                                            title: "\(row.kind ?? "агент") · \(row.label)"))
                     }
                 }
-                let step: String? = row.lastAction.flatMap { $0.isEmpty ? nil : StepText.action($0).text }
-                let planCount: String? = row.agent?.plan.flatMap { $0.total > 0 ? $0.count : nil }
-                let detail: [String] = [planCount, row.kind, row.owner, step].compactMap { $0 }.filter { !$0.isEmpty }
-                if !detail.isEmpty {
-                    Text(detail.joined(separator: " · "))
-                        .font(.ui(Theme.sizeMicro)).foregroundStyle(Theme.textFaint)
-                        .lineLimit(1).truncationMode(.tail)
+                if let stop = api?.stop, (row.agent?.status ?? .running) == .running {
+                    SubagentLink(title: "Стоп", danger: true) { row.ids.forEach(stop) }
+                        .accessibilityLabel("Остановить: \(row.label)")
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            (Text(((row.agent?.tokens).flatMap { $0 > 0 ? "\(SubagentFormat.tokens($0)) · " : nil } ?? "")
-                  + SubagentFormat.clock(ms: now - row.since))
-             + quietText(row.agent, nowMs: now))
-                .fixedSize()
-            if let open = api?.open, row.toolUseId != nil || row.agent != nil {
-                SubagentLink(title: "Открыть") {
-                    open(SubagentTarget(toolUseId: row.toolUseId, agentId: row.agent?.id,
-                                        title: "\(row.kind ?? "агент") · \(row.label)"))
-                }
-            }
-            if let stop = api?.stop {
-                SubagentLink(title: "Стоп", danger: true) { row.ids.forEach(stop) }
-                    .accessibilityLabel("Остановить: \(row.label)")
+            if more && expandable {
+                WhoLine(kind: row.kind, model: ModelLabel.explicit(row.agent?.model).map { ModelLabel.name(models: [], model: $0) },
+                        extra: SubagentFormat.cost(row.agent))
             }
         }
         .font(.ui(Theme.sizeMicro))
         .monospacedDigit()
         .foregroundStyle(Theme.textFaint)
         .padding(.vertical, 6)
+    }
+
+    private var label: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: Theme.s1) {
+                Text(row.label).font(.ui(Theme.sizeMeta)).foregroundStyle(Theme.text).lineLimit(1)
+                if row.ids.count > 1 {
+                    Text("× \(row.ids.count)").font(.ui(Theme.sizeMeta)).foregroundStyle(Theme.textMuted).fixedSize()
+                }
+            }
+            let step: String? = row.lastAction.flatMap { $0.isEmpty ? nil : StepText.action($0).text }
+            let planCount: String? = row.agent?.plan.flatMap { $0.total > 0 ? $0.count : nil }
+            let detail: [String] = [planCount, row.owner, step].compactMap { $0 }.filter { !$0.isEmpty }
+            if !detail.isEmpty {
+                Text(detail.joined(separator: " · "))
+                    .font(.ui(Theme.sizeMicro)).foregroundStyle(Theme.textFaint)
+                    .lineLimit(1).truncationMode(.tail)
+            }
+        }
     }
 }
 

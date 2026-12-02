@@ -242,7 +242,7 @@ export function appConnectLink(origin: string): string {
 }
 
 /** A hub that is not ours: the phone apps default to code.acme.test, so the
- *  person has to be told to pick «Другой хаб» and type this host. */
+ *  person has to be told to pick «Свой сервер» and type this host. */
 export function isCustomHub(hostname: string = location.hostname): boolean {
   return !/(^|\.)acme\.test$/i.test(hostname);
 }

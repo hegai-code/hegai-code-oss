@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { errorText } from './errorText.js';
 import type { Subagent } from '@cc-remote/shared';
 import { createSocketWatch, PING_EVERY_MS, type SocketWatch } from './socketWatch.js';
 import { transcribeProject, type PolishResult } from './polish.js';
@@ -701,7 +702,7 @@ export function useCentral(
    *  kind a successful reconnect is allowed to retract. */
   const connErrRef = useRef(false);
   const flashError = useCallback((message: string, ms = 6000) => {
-    setError(message);
+    setError(errorText(message));
     if (errTimer.current) clearTimeout(errTimer.current);
     errTimer.current = setTimeout(() => setError(null), ms);
   }, []);

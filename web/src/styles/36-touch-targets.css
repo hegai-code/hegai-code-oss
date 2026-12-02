@@ -1,0 +1,40 @@
+/* Touch targets, ≥44px, on a finger (pointer: coarse) only — the desktop keeps
+   its compact density. The start screen's chips and rows, the side panel's
+   project rows and «···», the context menus and the dialog buttons were 17–35px
+   tall (UI audit 01.12.2026). */
+@media (pointer: coarse) {
+  .start-composer .agent-opt,
+  .start-composer .tgt-chip,
+  .start-target .pt-btn,
+  .start-target .pt-link,
+  .sl-more {
+    min-height: 44px;
+  }
+  .start-composer .agent-opt { padding-inline: 12px; min-width: 44px; }
+  .tgt-item .pc-pick { min-height: 44px; }
+  .tgt-item .pcp-more > summary,
+  .pc-dots {
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ctxmenu .ws-more-item,
+  .pcp-menu .ws-more-item { min-height: 44px; }
+  .modal-actions .btn { min-height: 44px; padding-inline: 18px; }
+  .wt-opt .wt-item .ghost { min-height: 44px; }
+}
+
+/* A machine that is off, said in words and not only by the 7×7 dot. */
+.tgt-off-text { flex: 0 0 auto; font-size: var(--size-small, 12px); color: var(--attn); }
+.start-offline {
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--surface-hover);
+  color: var(--text);
+  font-size: var(--size-small, 13px);
+  line-height: 1.4;
+}
+.start-offline a { color: inherit; text-decoration: underline; }

@@ -32,13 +32,18 @@ export function DialogView({ spec, id, onClose }: { spec: Spec; id?: string; onC
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const primaryRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   const [text, setText] = useState(spec.kind === 'text' ? spec.initial : '');
   const cancelValue: Result = spec.kind === 'confirm' ? false : spec.kind === 'text' ? null : undefined;
   const submitValue = (): Result => (spec.kind === 'confirm' ? true : spec.kind === 'text' ? text : undefined);
 
   useEffect(() => {
     const el = inputRef.current;
-    if (el) { el.focus(); el.select(); } else primaryRef.current?.focus();
+    // A destructive confirm starts on «Отмена»: Enter or Space on a stray key
+    // must not delete anything.
+    if (el) { el.focus(); el.select(); }
+    else if (spec.kind === 'confirm' && spec.danger) cancelRef.current?.focus();
+    else primaryRef.current?.focus();
   }, []);
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -87,7 +92,7 @@ export function DialogView({ spec, id, onClose }: { spec: Spec; id?: string; onC
           />
         )}
         <div className="modal-actions">
-          {spec.kind !== 'notice' && <button type="button" className="btn" onClick={() => onClose(cancelValue)}>Отмена</button>}
+          {spec.kind !== 'notice' && <button ref={cancelRef} type="button" className="btn" onClick={() => onClose(cancelValue)}>Отмена</button>}
           <button ref={primaryRef} type="button" className={`btn ${danger ? 'danger' : 'primary'}`} onClick={() => onClose(submitValue())}>{confirmLabel}</button>
         </div>
       </div>

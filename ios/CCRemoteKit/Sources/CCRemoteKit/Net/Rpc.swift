@@ -29,6 +29,16 @@ public struct FsPeekResult: Decodable, Sendable {
     public let mtime: Double
     public let eof: Bool
 }
+/// One window of `fs.download` — the same shape as `fs.peek`.
+public struct FsDownloadResult: Decodable, Sendable {
+    public let path: String
+    public let offset: Int
+    public let data: String
+    public let bytes: Int
+    public let size: Int
+    public let mtime: Double
+    public let eof: Bool
+}
 /// `fs.mkdir`: `created == false` — такая папка уже была (свежей она не считается).
 public struct FsMkdirResult: Decodable, Sendable {
     public let path: String
@@ -107,8 +117,9 @@ public struct ProjectsResult: Decodable, Sendable {
 public extension CentralClient {
     private func obj(_ pairs: [String: JSONValue]) -> JSONValue { .object(pairs) }
 
-    private func call<T: Decodable & Sendable>(_ machineId: String, _ method: String, _ params: [String: JSONValue]) async throws -> T {
-        let result = try await rpc(machineId: machineId, method: method, params: .object(params))
+    private func call<T: Decodable & Sendable>(_ machineId: String, _ method: String, _ params: [String: JSONValue],
+                                                          timeout: TimeInterval? = nil) async throws -> T {
+        let result = try await rpc(machineId: machineId, method: method, params: .object(params), timeout: timeout)
         // Typed conversion off the main actor (the reply can be megabytes).
         return try await result.decodeOffMain(as: T.self)
     }
@@ -170,6 +181,70 @@ public extension CentralClient {
             if clip && out.count >= maxBytes { return out.prefix(maxBytes) }
             // A window that moves nothing would loop forever.
             guard part.bytes > 0, out.count <= maxBytes else { throw ClientError.rpc("bad window") }
+        }
+    }
+
+    /// Whether the file can be read at all: a one-byte `fs.download` window. The
+    /// chip under an answer shows only when this passes (no file / outside the
+    /// project — the agent refuses and the chip stays hidden). Returns the size.
+    public func probeFile(machineId: String, cwd: String, path: String) async throws -> Int {
+        let raw = try await rpc(machineId: machineId, method: "fs.download", params: .object([
+            "cwd": .string(cwd), "path": .string(path), "offset": .number(0), "length": .number(1),
+        ]))
+        return try await raw.decodeOffMain(as: FsDownloadResult.self).size
+    }
+
+    /// The whole file into `url`, `fs.download` windows written as they arrive
+    /// (a 64 MB file is never held in memory). A change of mtime/size between
+    /// windows means two generations of the file: start over, once.
+    /// Bigger than `maxBytes` — `FileDownloadError.tooLarge` before the first
+    /// byte is written. `progress(done, total)` runs after every window.
+    @discardableResult
+    public func downloadFile(machineId: String, cwd: String, path: String, to url: URL,
+                             maxBytes: Int = FileLinks.maxDownloadBytes,
+                             progress: (@Sendable (Int, Int) -> Void)? = nil) async throws -> Int {
+        let scope = storageScope
+        let window = 512 * 1024
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+            throw ClientError.rpc("cannot create \(url.lastPathComponent)")
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        var attempts = 0
+        restart: while true {
+            try handle.truncate(atOffset: 0)
+            try handle.seek(toOffset: 0)
+            var done = 0
+            var first: (mtime: Double, size: Int)?
+            while true {
+                try Task.checkCancellation()
+                let raw = try await rpc(machineId: machineId, method: "fs.download", params: .object([
+                    "cwd": .string(cwd), "path": .string(path),
+                    "offset": .number(Double(done)), "length": .number(Double(window)),
+                ]))
+                let part = try await raw.decodeOffMain(as: FsDownloadResult.self)
+                try Task.checkCancellation()
+                guard scope == storageScope else { throw ClientError.connectionClosed }
+                if let first {
+                    if first.mtime != part.mtime || first.size != part.size {
+                        attempts += 1
+                        if attempts > 1 { throw ClientError.rpc("file changed while reading") }
+                        continue restart
+                    }
+                } else {
+                    guard part.size <= maxBytes else { throw FileDownloadError.tooLarge(part.size) }
+                    first = (part.mtime, part.size)
+                }
+                guard part.offset == done, let bytes = Data(base64Encoded: part.data), bytes.count == part.bytes else {
+                    throw ClientError.rpc("bad window")
+                }
+                try handle.write(contentsOf: bytes)
+                done += bytes.count
+                progress?(done, part.size)
+                if part.eof { return done }
+                // A window that moves nothing would loop forever.
+                guard part.bytes > 0, done <= maxBytes else { throw ClientError.rpc("bad window") }
+            }
         }
     }
 
@@ -359,7 +434,10 @@ public extension CentralClient {
     /// «Новый проект»: папка под корнем проектов машины (git init, README, первый
     /// коммит — делает агент), как в вебе. Только владелец устройства.
     public func createProject(machineId: String, name: String, gitUrl: String? = nil) async throws -> ProjectCreateResult {
-        try await call(machineId, "projects.create", ProjectAdmin.createParams(name: name, gitUrl: gitUrl))
+        // Агент клонирует до 120 с (project-ops.ts): общие 30 с оборвали бы ожидание раньше.
+        let cloning = !(gitUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return try await call(machineId, "projects.create", ProjectAdmin.createParams(name: name, gitUrl: gitUrl),
+                              timeout: cloning ? 135 : nil)
     }
 
     /// «Удалить с машины»: папка уходит в `~/.cc-remote/trash`, живая сессия — отказ.

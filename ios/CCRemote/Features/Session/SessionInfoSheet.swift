@@ -188,6 +188,7 @@ struct SessionInfoSheet: View {
                 if case .failure(let failure) = result { error = "Не удалось сохранить: \(failure.localizedDescription)" }
             }
         }
+        .modifier(FileLinksInSheet())
         .presentationDetents([.fraction(0.78), .large])
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.bg)

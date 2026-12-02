@@ -4,23 +4,30 @@ import android.content.Context
 import net.hegai.code.core.SessionBinding
 
 /**
- * The stored workspace session, bound to the hub that issued it ([SessionBinding]). Reads never return a
- * session for a hub other than the one asked about; [forHub] reports a foreign one so the caller can
- * clear it and revoke it where it was issued.
+ * The active profile's hub and session, for workers and receivers ([ProfileStore] holds the profiles). The pair is
+ * read together and bound to the hub that issued it ([SessionBinding]): use both halves of the value for the URL and
+ * the bearer, never a second read next to a separately read token.
  */
 class HubSession(private val context: Context) {
-    private val vault = SessionVault(context)
-    /** null: nothing stored (or unreadable). */
-    fun open(hub: String): SessionBinding.Opened? = vault.read()?.let { SessionBinding.open(it, hub) }
-    /** The token if, and only if, it belongs to [hub]. */
-    fun forHub(hub: String): String? = (open(hub) as? SessionBinding.Opened.Valid)?.token
+    /** null: signed out, or the stored session belongs to another hub. */
+    fun bound(): SessionBinding.Bound? = activeProfile()?.let { (_, bound) -> bound }
+
+    /** The active profile's id with its bound session (null: signed out or no session for that hub). */
+    fun activeProfile(): Pair<String, SessionBinding.Bound>? {
+        val store = ProfileStore.get(context)
+        val profile = store.load().active ?: return null
+        return store.token(profile)?.let { profile.id to SessionBinding.Bound(profile.hub, it) }
+    }
+
     /**
-     * The configured hub and its session as ONE pair (null: signed out, or the stored session belongs to another
-     * hub). Workers and receivers use both halves of this value for the URL and the bearer — never a second
-     * [HubConfig.base] read next to a separately read token.
+     * A named profile's hub, session and account — NOT the active one: a push action must go to the server that raised
+     * the notification, whatever profile is active by the time it is tapped. Null when that profile is gone or signed out.
      */
-    fun bound(): SessionBinding.Bound? = SessionBinding.bound(vault.read(), HubConfig.base(context))
-    fun write(hub: String, token: String) = vault.write(SessionBinding.seal(hub, token))
-    /** false: the removal did not reach storage, so the session may still be there. */
-    fun clear(): Boolean = vault.clear()
+    fun of(profileId: String): Triple<SessionBinding.Bound, String?, Boolean>? {
+        val store = ProfileStore.get(context)
+        val book = store.load()
+        val profile = book.get(profileId) ?: return null
+        val bound = store.token(profile)?.let { SessionBinding.Bound(profile.hub, it) } ?: return null
+        return Triple(bound, profile.userId, book.activeId == profileId)
+    }
 }

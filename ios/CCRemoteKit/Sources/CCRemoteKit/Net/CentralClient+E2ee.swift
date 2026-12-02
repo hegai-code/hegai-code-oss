@@ -36,7 +36,13 @@ public extension E2eeKeyRing {
     }
 
     /// One ring for the whole process: the main connection and every pane read the same keys.
-    static let shared = E2eeKeyRing()
+    /// Its storage is the ACTIVE server profile's own item (`rebind(profile:)` on every switch);
+    /// a launch with no `AppSettings` yet (a notification action) reads the persisted active one.
+    static let shared = E2eeKeyRing(
+        storage: KeychainE2eeStorage(profile: ProfileStore.persisted(in: UserDefaults.standard)?.activeId))
+
+    /// Switch the shared ring to profile `profile`'s keys (nil = the legacy global item).
+    func rebind(profile: UUID?) { rebind(storage: KeychainE2eeStorage(profile: profile)) }
 }
 
 /// A send to a private machine that did not go out, kept in memory so the person gets the words back.
@@ -154,6 +160,9 @@ public extension CentralClient {
         var seen = Set<String>()
         let sessions = (known + incoming).filter { seen.insert($0.sessionId).inserted }
         navigationTitles.purge(machineId: machineId, sessions: sessions)
+        // Скачанные по ссылкам файлы этой машины (QuickLook) — тоже открытый текст
+        // (FileOpen.swift ещё и перепроверяет приватность перед показом).
+        FileLinks.purgeDownloads(machineId: machineId)
         let cache = transcripts
         Task { await cache.purge(machineId: machineId) }
     }

@@ -49,6 +49,7 @@ import { teamApi } from './teamApi.js';
 import { AccessPage } from './AccessPage.js';
 import { LinkPage } from './LinkPage.js';
 import { AppPage } from './AppPage.js';
+import { PairPage } from './PairPage.js';
 import { SupportLoginPage } from './SupportLoginPage.js';
 import { Landing } from './Landing.js';
 import { SetupPage } from './SetupPage.js';
@@ -120,6 +121,8 @@ export function App() {
   if (location.pathname === '/link' || location.pathname === '/link/') return <><TelegramSignedInBanner /><LinkPage /></>;
   // What the phone QR code opens: a store for a phone, both buttons otherwise.
   if (location.pathname === '/app' || location.pathname === '/app/') return <AppPage />;
+  // What a phone-pairing QR opens (`/pair#p=…`): hands the secret to the app.
+  if (location.pathname === '/pair' || location.pathname === '/pair/') return <PairPage />;
   // The one-time link the owner of a team passes to HegAI support. It renders
   // outside the shell: the person has no session yet.
   if (location.pathname === '/support-login' || location.pathname === '/support-login/') return <SupportLoginPage />;
@@ -1031,14 +1034,14 @@ function ControlPlaneApp() {
     (!!c.active.runId || c.busy);
 
   if (authState === 'loading') {
-    return <div className="auth-screen"><div className="auth-card"><span className="topbar-brand"><HegaiMark size={18} mono="var(--action)" /> heg<b>ai</b> remote</span><p>Загружаем пространство…</p></div></div>;
+    return <div className="auth-screen"><div className="auth-card"><span className="topbar-brand"><HegaiMark size={18} mono="var(--action)" /> {publicConfig?.brandName ?? 'Hegai Code'}</span><p>Загружаем пространство…</p></div></div>;
   }
   // The front door is the one screen a community member meets before anything
   // else, and the whole product behind it speaks Russian. Register-neutral on
   // purpose («на своих машинах», not «твоих»/«ваших»): the community screens say
   // «ты», Settings still says «вы», and the door should not pick that fight.
   if (authState === 'offline') {
-    return <div className="auth-screen"><div className="auth-card"><span className="topbar-brand"><HegaiMark size={18} mono="var(--action)" /> heg<b>ai</b> remote</span><h1>Нет связи с хабом</h1><p>Приложение загрузилось из кэша, но до хаба не достучаться. Сессии идут на машинах и ничего не теряют — экран вернётся сам, как только появится сеть.</p><button className="btn primary auth-login" onClick={() => void refreshIdentity()}>Попробовать сейчас</button></div></div>;
+    return <div className="auth-screen"><div className="auth-card"><span className="topbar-brand"><HegaiMark size={18} mono="var(--action)" /> {publicConfig?.brandName ?? 'Hegai Code'}</span><h1>Нет связи с хабом</h1><p>Приложение загрузилось из кэша, но до хаба не достучаться. Сессии идут на машинах и ничего не теряют — экран вернётся сам, как только появится сеть.</p><button className="btn primary auth-login" onClick={() => void refreshIdentity()}>Попробовать сейчас</button></div></div>;
   }
   // Signed in with the first factor only: the hub's session opens nothing yet.
   if (authState === 'mfa' && mfaState) {

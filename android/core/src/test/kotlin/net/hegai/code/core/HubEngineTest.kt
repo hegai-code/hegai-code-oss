@@ -272,6 +272,16 @@ class HubEngineTest {
         h.receive("""{"type":"rpc_response","requestId":"$id","ok":true,"result":{}}""")
         assertEquals(1, outcomes.size); assertTrue(outcomes.single().isFailure)
     }
+    @Test fun `a long request waits its own deadline and times out as RequestTimeout`() {
+        val h = Harness(); h.ready(); val outcomes = mutableListOf<Result<JsonObject>>()
+        h.engine.request("rpc_request", buildJsonObject {
+            put("machineId", "m"); put("method", "projects.create"); put("params", buildJsonObject {})
+        }, timeoutMs = 135_000) { outcomes += it }
+        h.time += 31_000; h.engine.tick()
+        assertTrue(outcomes.isEmpty())
+        h.time += 105_000; h.engine.tick()
+        assertTrue(outcomes.single().exceptionOrNull() is RequestTimeout)
+    }
     @Test fun `correlated memory requests and run settings follow canonical shapes`() {
         val h = Harness(); h.ready(active = true); h.select(); h.history(); h.opened()
         h.engine.setOptions(RunOptions("gpt-5.5", "high", "plan")); h.engine.compact()

@@ -63,11 +63,13 @@ private struct StepLine: View {
 struct WhoLine: View {
     var kind: String? = nil
     var model: String? = nil
+    /// Что стоила работа: «12 вызовов», «41k токенов» — у раскрытой карточки.
+    var extra: [String] = []
 
     var body: some View {
         // A bare alias («opus») reads as a name: «Opus».
         let shown = model.map { $0.range(of: #"^[a-z]+$"#, options: .regularExpression) != nil ? $0.prefix(1).uppercased() + $0.dropFirst() : $0 }
-        let parts: [String] = [kind, shown].compactMap { $0 }.filter { !$0.isEmpty }
+        let parts: [String] = ([kind, shown].compactMap { $0 } + extra).filter { !$0.isEmpty }
         if !parts.isEmpty {
             Text(parts.joined(separator: " · "))
                 .font(.ui(Theme.sizeMicro))

@@ -55,6 +55,7 @@ public enum ProjectAdmin {
         let m = message.lowercased()
         if m.contains("already exists") { return "Проект с таким именем уже есть." }
         if m.contains("limit reached") { return "На машине уже максимум проектов — уберите один, и место освободится." }
+        if m == "rpc timeout" { return "Ответ от машины не получен. Клонирование могло продолжиться — проект появится в списке." }
         if m.contains("timed out") { return "Git не ответил за две минуты — проверьте адрес или попробуйте позже." }
         if m.contains("read-only workspace") { return "В этом пространстве у вас только просмотр — создать проект можно на своей машине." }
         return message
@@ -103,6 +104,43 @@ public enum ProjectAdmin {
         machine?.canControl == true && origin == .root && !busy
     }
 
+    /// Почему нельзя «Удалить с машины»; nil — можно. Те же условия, что у `canRemoveProject`,
+    /// но с причиной для неактивного пункта меню.
+    public static func removeBlockReason(machine: MachineSnapshot?, origin: ProjectOrigin?, busy: Bool) -> String? {
+        guard let machine, machine.online else { return "Машина не в сети" }
+        if machine.canControl != true { return "Нет прав на эту машину" }
+        if origin != .root { return "Убрать можно только проект из папки проектов" }
+        if busy { return "В проекте идёт сессия" }
+        return nil
+    }
+
+    /// Почему нельзя создать новый проект на машине; nil — можно.
+    public static func newProjectBlockReason(machine: MachineSnapshot?) -> String? {
+        guard let machine, machine.online else { return "Машина не в сети" }
+        if machine.canControl != true { return "Нет прав на эту машину" }
+        return nil
+    }
+
+    /// Почему «Отправить» на стартовом экране не сработает; nil — можно слать.
+    public static func startBlockReason(hasTarget: Bool, machine: MachineSnapshot?) -> String? {
+        if machine == nil && !hasTarget { return "Выберите проект, чтобы отправить задачу" }
+        guard let machine else { return "Машина недоступна — выберите другой сервер" }
+        if !machine.online { return "Машина не в сети — задачу можно отправить, когда она подключится" }
+        if !machine.canStartHere { return "Нет прав запускать задачи на этой машине" }
+        if !hasTarget { return "Выберите проект, чтобы отправить задачу" }
+        return nil
+    }
+
+    /// Git-адрес для клона: только https, необязателен. nil — адрес годится (или пуст).
+    public static func gitUrlProblem(_ raw: String) -> String? {
+        let url = raw.trimmingCharacters(in: .whitespaces)
+        if url.isEmpty { return nil }
+        guard url.lowercased().hasPrefix("https://"), !url.contains(" ") else {
+            return "Адрес должен начинаться с https://"
+        }
+        return nil
+    }
+
     /// Удалять сессию можно на машине с полным контролем или свою
     /// (`canEditSession` в App.tsx): участник чужие записи не удаляет.
     public static func canDeleteSession(machine: MachineSnapshot?, session: SessionSummary, viewerId: String?) -> Bool {
@@ -123,4 +161,16 @@ public struct ProjectCreateResult: Decodable, Sendable {
 public struct ProjectRemoveResult: Decodable, Sendable {
     public let ok: Bool
     public let movedTo: String?
+}
+
+/// Команда подключения машины — как в вебе (`ConnectMachine.tsx`, `GO_COMMAND`):
+/// агент сам покажет код, его подтверждают на `<хаб>/link`.
+public enum ConnectMachineCommands {
+    public static func unix(origin: String) -> String { "curl -fsSL \(trim(origin))/go | bash" }
+    public static func windows(origin: String) -> String { "irm \(trim(origin))/go.ps1 | iex" }
+    public static func trim(_ origin: String) -> String {
+        var o = origin
+        while o.hasSuffix("/") { o.removeLast() }
+        return o
+    }
 }

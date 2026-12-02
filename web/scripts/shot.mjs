@@ -191,6 +191,9 @@ const VIEWS = [
   { screen: 'sessionHelpers', width: 1100, height: 900, theme: 'light' },
   { screen: 'sessionHelpers', width: 1100, height: 900, theme: 'dark' },
   { screen: 'sessionHelpers', width: 390, height: 844, theme: 'light', dsf: 2 },
+  // Folded by default (01.12.2026): one opened card, the opened «В фоне» panel.
+  { screen: 'sessionHelpers', width: 1100, height: 900, theme: 'light', click: '.sa-fold-head', tag: 'card-open' },
+  { screen: 'sessionHelpers', width: 1100, height: 900, theme: 'light', click: '.sa-panel-toggle', tag: 'panel-open' },
   { screen: 'fullInset', width: 390, height: 844, theme: 'light', dsf: 2, sat: 54, sab: 34 },
   // Dark too, and the phone especially: the turn's clock lives INSIDE the plate
   // now, and --text-faint on --chip is the one pairing where "is the time still

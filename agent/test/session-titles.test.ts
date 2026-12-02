@@ -100,9 +100,10 @@ test('deleting a Codex session moves every rollout carrying that id to trash', a
     assert.equal(trashed.length, 2);
     assert.equal(await readFile(path.join(trash, trashed[0]!), 'utf8'), '{"type":"session_meta"}\n');
 
-    // Second delete of the same id: nothing left to move, and the caller hears
-    // about it instead of getting a cheerful { ok: true }.
-    await assert.rejects(() => deleteCodexSession(id, trash), /no Codex rollout found/);
+    // Second delete of the same id: nothing left to move — already done, so
+    // it succeeds with nothing removed (the hub then tombstones the session).
+    assert.deepEqual(await deleteCodexSession(id, trash), { removed: 0 });
+    assert.equal((await readdir(trash)).length, 2);
   } finally {
     if (previous === undefined) delete process.env['CODEX_HOME'];
     else process.env['CODEX_HOME'] = previous;

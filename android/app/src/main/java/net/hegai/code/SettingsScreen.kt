@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -84,21 +86,11 @@ fun sizeLabel(bytes: Double?) = bytes?.let { if (it >= 1024 * 1024 * 1024) "%.1f
         item { Section("Аккаунт") {
             Text(state.viewer?.fullName ?: "Hegai"); Text(state.viewer?.email.orEmpty(), style = MaterialTheme.typography.bodyMedium)
             TextButton({ confirmLogout = true }) { Text("Выйти из аккаунта") }
-            // Google Play: an app with accounts must let the person delete it from inside the app.
-            TextButton({ deleteError = null; deleteTyped = ""; confirmDelete = true }) {
-                Text("Удалить аккаунт", color = MaterialTheme.colorScheme.error)
-            }
-            TextButton({ runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(HubUrl.deleteAccount(hubBase)))) } }) {
-                Text("Другие способы удалить аккаунт", style = MaterialTheme.typography.bodySmall)
-            }
             TextButton({ runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(HubUrl.privacy(hubBase)))) } }) {
                 Text("Политика конфиденциальности")
             }
         } }
-        item { Section("Сервер") {
-            ValueRow("Адрес", HubUrl.label(hubBase))
-            TextButton({ serverOpen = true }) { Text("Изменить сервер") }
-        } }
+        item { MyServers(model) { serverOpen = true } }
         item { SignInMethods(model, state.activeAccess) }
         item { Section("Рабочее пространство") {
             selectableWorkspaces(state.viewer?.workspaces.orEmpty()).forEach { workspace ->
@@ -157,11 +149,21 @@ fun sizeLabel(bytes: Double?) = bytes?.let { if (it >= 1024 * 1024 * 1024) "%.1f
             TextButton({ model.prefetchRecent(force = true) }, enabled = prefetch == null && state.connection == Connection.READY) { Text("Скачать последние разговоры") }
             TextButton({ clear = true }) { Text("Очистить сохранённую историю") }
         } }
+        // Google Play: an app with accounts must let the person delete it from inside the app. Kept apart from «Выйти».
+        item { Column(Modifier.padding(top = 32.dp)) { Section("Опасная зона") {
+            Text("Удаление аккаунта нельзя отменить.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            TextButton({ deleteError = null; deleteTyped = ""; confirmDelete = true }) {
+                Text("Удалить аккаунт", color = MaterialTheme.colorScheme.error)
+            }
+            TextButton({ runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(HubUrl.deleteAccount(hubBase)))) } }) {
+                Text("Другие способы удалить аккаунт", style = MaterialTheme.typography.bodySmall)
+            }
+        } } }
         item { Text("Hegai Code · ${BuildConfig.VERSION_NAME}", Modifier.padding(vertical = 24.dp), style = MaterialTheme.typography.bodyMedium) }
     }
     if (serverOpen) HubServerDialog(model, signedIn = true) { serverOpen = false }
     if (confirmLogout) AlertDialog(onDismissRequest = { confirmLogout = false }, title = { Text("Выйти из аккаунта?") },
-        text = { Text("Локальные черновики и история на этом телефоне будут удалены. История на сервере сохранится.") },
+        text = { Text("Вход на этом сервере будет закрыт, его черновики и история на этом телефоне удалены. История на сервере сохранится. Другие ваши серверы останутся.") },
         confirmButton = { TextButton(logout) { Text("Выйти") } }, dismissButton = { TextButton({ confirmLogout = false }) { Text("Отмена") } })
     if (confirmDelete) AlertDialog(onDismissRequest = { if (!deleting) confirmDelete = false }, title = { Text("Удалить аккаунт?") },
         text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -183,6 +185,47 @@ fun sizeLabel(bytes: Double?) = bytes?.let { if (it >= 1024 * 1024 * 1024) "%.1f
     if (clear) AlertDialog(onDismissRequest = { clear = false }, title = { Text("Очистить историю этого пространства?") },
         text = { Text("Черновики и другие пространства сохранятся. История снова загрузится с сервера при открытии сессии.") },
         confirmButton = { TextButton({ model.clearHistoryCache(); clear = false }) { Text("Очистить") } }, dismissButton = { TextButton({ clear = false }) { Text("Отмена") } })
+}
+/** «Мои серверы» (docs/SERVER-PROFILES.md): one row per profile (host + account), a check on the active one, tap = switch. */
+@Composable private fun MyServers(model: HubViewModel, add: () -> Unit) {
+    val book by model.serverBook.collectAsStateWithLifecycle()
+    // (profile, revoke): «Выйти» revokes at the profile's hub, «Забыть на этом телефоне» is local only.
+    var confirm by remember { mutableStateOf<Pair<Profile, Boolean>?>(null) }
+    Section("Мои серверы") {
+        book.profiles.forEach { profile ->
+            val active = profile.id == book.activeId
+            val signedOut = !remember(profile, book) { model.hasSession(profile) }
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = !active) { model.activateProfile(profile.id) },
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(HubUrl.label(profile.hub), style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            when {
+                                signedOut -> "Вход истёк — войдите снова"
+                                profile.label.isBlank() || profile.label == HubUrl.label(profile.hub) -> "Аккаунт определяется…"
+                                else -> profile.label
+                            },
+                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (active) Icon(Icons.Outlined.Check, "Активный сервер")
+                }
+                Row {
+                    TextButton({ confirm = profile to true }) { Text("Выйти") }
+                    TextButton({ confirm = profile to false }) { Text("Забыть на этом телефоне") }
+                }
+            }
+        }
+        TextButton(add) { Text("Добавить сервер") }
+    }
+    confirm?.let { (profile, revoke) ->
+        AlertDialog(onDismissRequest = { confirm = null },
+            title = { Text(if (revoke) "Выйти с сервера ${HubUrl.label(profile.hub)}?" else "Забыть сервер ${HubUrl.label(profile.hub)}?") },
+            text = { Text(if (revoke) "Вход будет закрыт на сервере. Черновики и история этого сервера на телефоне будут удалены, остальные серверы останутся."
+                else "Сервер пропадёт только с этого телефона: его черновики и история здесь будут удалены. Вход на самом сервере не закрывается — используйте это, если сервер недоступен.") },
+            confirmButton = { TextButton({ confirm = null; if (revoke) model.signOutProfile(profile.id) else model.forgetProfile(profile.id) }) { Text(if (revoke) "Выйти" else "Забыть") } },
+            dismissButton = { TextButton({ confirm = null }) { Text("Отмена") } })
+    }
 }
 @Composable fun UsageCard(label: String, usage: JsonObject) {
     Text(label, style = MaterialTheme.typography.titleMedium)

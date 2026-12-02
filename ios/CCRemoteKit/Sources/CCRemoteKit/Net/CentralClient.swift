@@ -248,6 +248,15 @@ public final class CentralClient {
     public private(set) var lastError: FlashError?
     /// Two failed handshakes with no frame received => probably a bad token/URL.
     public private(set) var authWarning = false
+    /// The hub answered the socket upgrade with 401: the saved session is
+    /// refused (expired or revoked), not a flaky network. 403 is NOT counted: the
+    /// hub also sends it for a valid session (account deletion in progress, no
+    /// workspace, expired support grant), and «sign in again» would revoke it. Cleared by the first
+    /// frame of any later connection, a sign-out or a new `connect`.
+    public private(set) var authRejected = false
+
+    /// User-initiated «Повторить» on the sign-in-refused banner.
+    public func retryConnection() { forceReconnect() }
 
     /// Bumped on the first connect, and afterwards ONLY when a gap in the
     /// connection turns out to have cost us something — see `focusedRunSignature`.
@@ -865,6 +874,7 @@ public final class CentralClient {
         errClearTask?.cancel()
         failedHandshakes = 0
         authWarning = false
+        authRejected = false
         notifs.clear()
         notifs.resetSeed()
         notifs.viewerId = nil
@@ -1433,6 +1443,7 @@ public final class CentralClient {
             retry = 0
             failedHandshakes = 0
             authWarning = false
+            authRejected = false
             status = .open
             // A REPLACEMENT socket is not new information. Nothing in `active` /
             // `activeRuns` has moved while we were disconnected (frames are the
@@ -1564,11 +1575,15 @@ public final class CentralClient {
     }
 
     private func handleDrop() {
+        // Read before teardown drops the task: only the upgrade response says
+        // «token refused» apart from «network down».
+        let refusedByHub = !gotFrameThisConnect && task?.handshakeStatus == 401
         teardownSocket()
         status = .closed
         if !gotFrameThisConnect {
             failedHandshakes += 1
             if failedHandshakes >= 2 { authWarning = true }
+            if refusedByHub { authRejected = true; authWarning = true }
         }
         // Preserve runId: the hub owns the run lifecycle and this socket is only
         // a replaceable subscriber. The next snapshot re-attaches the fresh one.
@@ -1588,7 +1603,11 @@ public final class CentralClient {
         // foreground (`appDidBecomeActive`) reconnects a closed socket at once.
         guard backgroundedAt == nil else { return }
         let delay: TimeInterval
-        if pathSatisfied {
+        if authRejected {
+            // A refused bearer will not start working by itself; do not hammer
+            // the hub every second. «Повторить» / a foreground return still retry at once.
+            delay = Self.offlineRetryDelay
+        } else if pathSatisfied {
             delay = Self.reconnectDelay(retry: retry)
             retry += 1
         } else {
@@ -3054,6 +3073,46 @@ public final class CentralClient {
         send(.registerPush(deviceToken: deviceToken, platform: "ios"), quiet: true)
     }
 
+    /// Tells the hub this client is connected to to stop pushing to this phone,
+    /// and returns once the frame has left the socket (or after `timeout`, or at
+    /// once when there is nothing to send). Run BEFORE pointing the client at
+    /// another server: the registration is re-sent on every connect, so the new
+    /// hub picks the phone up by itself (docs/SERVER-PROFILES.md, pushes).
+    /// `pushToken` is kept for exactly that reason.
+    ///
+    /// True when the hub is known to have stopped (or never had) this phone's
+    /// registration. False = the frame did not get out (no open socket, a failed
+    /// write, the timeout): the old hub may keep pushing, the caller owes it the
+    /// unregistration (`ProfilePushState`).
+    @discardableResult
+    public func unregisterPush(timeout: TimeInterval = 1.5) async -> Bool {
+        guard role == .primary, let token = pushToken else { return true }
+        guard status == .open, task != nil else { return false }
+        let gate = SingleResume()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            gate.arm(continuation)
+            let sent = send(.unregisterPush(deviceToken: token), quiet: true) { error in gate.fire(error == nil) }
+            if !sent { gate.fire(false); return }
+            Task { try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000)); gate.fire(false) }
+        }
+    }
+
+    /// Resumes its continuation exactly once, whichever of the callers gets there first.
+    private final class SingleResume: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Bool, Never>?
+        private var fired = false
+        func arm(_ c: CheckedContinuation<Bool, Never>) { lock.lock(); continuation = c; lock.unlock() }
+        func fire(_ result: Bool) {
+            lock.lock()
+            let c = fired ? nil : continuation
+            fired = true
+            continuation = nil
+            lock.unlock()
+            c?.resume(returning: result)
+        }
+    }
+
     public func runFor(machineId: String, sessionId: String) -> ActiveRunInfo? {
         activeRuns.first { $0.machineId == machineId && $0.sessionId == sessionId }
     }
@@ -3158,13 +3217,15 @@ public final class CentralClient {
 
     // MARK: RPC (id-correlated, 30s timeout)
 
-    public func rpc(machineId: String, method: String, params: JSONValue) async throws -> JSONValue {
+    public func rpc(machineId: String, method: String, params: JSONValue,
+                    timeout: TimeInterval? = nil) async throws -> JSONValue {
         let requestId = UUID().uuidString.lowercased()
         return try await pendingRpc.wait(
             id: requestId,
             context: (),
             timeoutError: ClientError.rpc("rpc timeout"),
-            startError: ClientError.connectionClosed
+            startError: ClientError.connectionClosed,
+            timeoutSeconds: timeout
         ) {
             send(.rpcRequest(requestId: requestId, machineId: machineId, method: method, params: params))
         }

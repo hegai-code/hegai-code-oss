@@ -44,7 +44,10 @@ object PushNotifications {
     fun cachedPrivate(context: Context, machineId: String): Boolean =
         runCatching { (wireJson.parseToJsonElement(SessionVault(context, "private-machines").read() ?: "[]") as JsonArray).any { it.jsonPrimitive.content == machineId } }.getOrDefault(false)
     fun display(context: Context, data: Map<String, String>) {
-        if (!enabled(context) || data["userId"] != owner(context) || HubSession(context).bound() == null) return
+        if (!enabled(context) || data["userId"] != owner(context)) return
+        // Only the active profile is registered for pushes: the push belongs to ITS server. The action carries that profile,
+        // so a tap after switching to another server still goes to the one that asked, never to the active one.
+        val (profileId, _) = HubSession(context).activeProfile() ?: return
         val runId = data["runId"]?.takeIf { it.length <= 200 } ?: return
         val open = Intent(context, MainActivity::class.java).apply {
             action = "net.hegai.code.OPEN_SESSION"
@@ -64,7 +67,7 @@ object PushNotifications {
             listOf(true to "Разрешить", false to "Отклонить").forEach { (allow, label) ->
                 val intent = Intent(context, PushActionReceiver::class.java).apply {
                     action = "net.hegai.code.DECISION"; putExtra("runId", runId); putExtra("requestId", data["requestId"])
-                    putExtra("userId", data["userId"]); putExtra("workspaceId", data["workspaceId"]); putExtra("allow", allow)
+                    putExtra("userId", data["userId"]); putExtra("workspaceId", data["workspaceId"]); putExtra("allow", allow); putExtra("profileId", profileId)
                 }
                 val pending = PendingIntent.getBroadcast(context, "$runId:${data["requestId"]}:$allow".hashCode(), intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
                 if (Build.VERSION.SDK_INT >= 31 && hasAIConsent(context, data["userId"].orEmpty())) builder.addAction(NotificationCompat.Action.Builder(0, label, pending).setAuthenticationRequired(true).build())
@@ -86,9 +89,13 @@ class PushActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (context.getSystemService(KeyguardManager::class.java).isDeviceLocked) return
         val owner = intent.getStringExtra("userId") ?: return
-        if (owner != PushNotifications.owner(context)) return
+        // The profile that raised the notification, not the active one (docs/SERVER-PROFILES.md): its hub, its session, its account.
+        val profileId = intent.getStringExtra("profileId") ?: return
+        val (bound, profileUser, isActive) = HubSession(context).of(profileId) ?: return
+        val (hub, token) = bound
+        // The account is the profile's own; a profile not yet identified is trusted only while it is still the active one.
+        if (profileUser != null) { if (profileUser != owner) return } else if (!isActive || owner != PushNotifications.owner(context)) return
         if (!hasAIConsent(context, owner)) return
-        val (hub, token) = HubSession(context).bound() ?: return
         val run = intent.getStringExtra("runId") ?: return
         val request = intent.getStringExtra("requestId") ?: return
         val pending = goAsync()
@@ -107,7 +114,7 @@ class PushActionReceiver : BroadcastReceiver() {
         var sent = false
         socket = http.newWebSocket(Request.Builder().url(url).header("Authorization", "Bearer $token").build(), object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (finished.get() || owner != PushNotifications.owner(context)) { finish(false); return }
+                if (finished.get()) { finish(false); return }
                 val value = runCatching { wireJson.parseToJsonElement(text).jsonObject }.getOrNull() ?: return
                 when(value.string("type")) {
                     "snapshot" -> {
@@ -115,7 +122,7 @@ class PushActionReceiver : BroadcastReceiver() {
                         if (viewer?.string("userId") != owner || viewer.objectValue("access")?.string("state").let { it != null && it != "active" }) { finish(false); return }
                         // A private machine takes decisions only sealed (docs/E2EE.md): answer in the app, never from here.
                         val machine = (value["activeRuns"] as? JsonArray).orEmpty().firstNotNullOfOrNull { (it as? JsonObject)?.takeIf { r -> r.string("runId") == run }?.string("machineId") }
-                        val privateMachine = machine == null || (value["machines"] as? JsonArray).orEmpty().any { m -> (m as? JsonObject)?.objectValue("machine")?.let { info -> info.string("machineId") == machine && (info["private"] as? JsonPrimitive)?.booleanOrNull == true } == true } || E2eeStore.get(context).has(machine)
+                        val privateMachine = machine == null || (value["machines"] as? JsonArray).orEmpty().any { m -> (m as? JsonObject)?.objectValue("machine")?.let { info -> info.string("machineId") == machine && (info["private"] as? JsonPrimitive)?.booleanOrNull == true } == true } || E2eeStore.forProfile(context, profileId).has(machine)
                         if (privateMachine) { finish(false); return }
                         webSocket.send(frame("subscribe") { put("runId", run) }.toString())
                     }

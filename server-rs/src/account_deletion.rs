@@ -222,6 +222,21 @@ impl WorkspaceStore {
         Ok(json!({"userId": user, "transfers": transfers(&c, user)?}))
     }
 
+    pub fn user_exists(&self, user: &str) -> Result<bool, String> {
+        let c = self.conn.lock().map_err(|_| "database lock poisoned")?;
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE user_id=?1)",
+            [user],
+            |r| r.get(0),
+        )
+        .map_err(db_err)
+    }
+
+    /// After an ADMIN started the erasure: take the person out of the teams
+    /// they only belong to right now (their open invitations go with the rows,
+    /// via `remove_membership_rows`), so teammates stop seeing them before the
+    /// slower hosted-data cleanup finishes. Teams they own are left to the
+    /// erasure itself (a refused preview guarantees nobody else is in them).
     #[cfg(test)]
     pub fn request_account_deletion(
         &self,
@@ -297,6 +312,19 @@ impl WorkspaceStore {
         }
         tx.execute("DELETE FROM auth_sessions WHERE user_id=?1", [user])
             .map_err(db_err)?;
+        // Leave every team the person does not own in this same transaction —
+        // memberships, shares, assignments and their open invitations — so a
+        // pending erasure is not still listed in other people's teams.
+        let foreign: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT m.workspace_id FROM memberships m JOIN workspaces w ON w.workspace_id=m.workspace_id WHERE m.user_id=?1 AND w.owner_user_id<>?1")
+                .map_err(db_err)?;
+            let rows = stmt.query_map([user], |r| r.get(0)).map_err(db_err)?;
+            rows.collect::<Result<_, _>>().map_err(db_err)?
+        };
+        for team in foreign {
+            crate::access::remove_membership_rows(&tx, &team, user)?;
+        }
         tx.execute("DELETE FROM enrollments WHERE user_id=?1", [user])
             .map_err(db_err)?;
         tx.execute(

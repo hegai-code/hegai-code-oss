@@ -6,6 +6,12 @@ import kotlinx.serialization.json.*
 /** A deliberately small consumer of shared/src/{web-protocol,protocol,rpc}.ts. */
 val wireJson = Json { ignoreUnknownKeys = true; coerceInputValues = true }
 
+/** A request got no answer in time; the work it asked for may still finish on the other side. */
+class RequestTimeout(message: String) : IllegalStateException(message)
+
+/** Shown instead of the composer for an archived session (web: «архив», iOS: session.archived banner). */
+const val ARCHIVED_NOTE = "Архив: файл переписки удалён с машины, история сохранена на сервере. Читать можно, продолжить нельзя."
+
 @Serializable data class Owner(val userId: String)
 @Serializable data class Access(val state: String = "active")
 @Serializable data class Workspace(val workspaceId: String, val name: String, val role: String = "member", val kind: String = "personal", val selfServe: Boolean = false)
@@ -32,6 +38,8 @@ val wireJson = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     // Stamped by the agent (probe prompt) or the hub (fleet spawn, 31.10.2026).
     @kotlinx.serialization.SerialName("automated") val wireAutomated: Boolean = false,
     val createdAt: Double? = null,
+    /** The transcript file is gone from the machine; the hub keeps the history, so it reads but cannot continue. */
+    val archived: Boolean = false,
 ) {
     val automated: Boolean get() {
         if (wireAutomated) return true
@@ -151,6 +159,7 @@ data class HubState(
         !activeAccess -> "Доступ пока не открыт"
         target == null -> "Выберите проект"
         locked -> "Машина зашифрована. Введите код пары, чтобы читать и писать"
+        session?.archived == true -> ARCHIVED_NOTE
         machine?.online != true -> "Машина не в сети. История доступна для чтения"
         machine?.canControl != true && (machine?.canStart != true || (session != null && !isMine(machine!!, session!!))) -> "Сессия доступна только для чтения"
         session?.livePid != null && runId == null -> "Сессия открыта в редакторе. Завершите её там, чтобы продолжить здесь"

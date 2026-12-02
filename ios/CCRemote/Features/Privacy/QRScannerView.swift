@@ -11,6 +11,10 @@ struct QRScannerScreen: View {
     /// scan (login screen) accepts anything and lets `HubLink.parse` judge.
     var accept: (String) -> Bool = { $0.hasPrefix("hcp1.") }
     var hint = "Наведите камеру на QR-код, который напечатала команда --pair"
+    /// Если камеры нет или в доступе отказано — вторая кнопка под объяснением
+    /// (вход по QR: «Ввести код»).
+    var fallbackTitle: String? = nil
+    var onFallback: (() -> Void)? = nil
     let onCode: (String) -> Void
     let onCancel: () -> Void
     @State private var failure: String?
@@ -22,6 +26,9 @@ struct QRScannerScreen: View {
             if let failure {
                 VStack(spacing: Theme.s3) {
                     Text(failure).font(SettingsStyle.body).foregroundStyle(.white).multilineTextAlignment(.center)
+                    if let fallbackTitle, let onFallback {
+                        ActionButton(fallbackTitle, wide: true) { onFallback() }
+                    }
                     ActionButton("Закрыть", kind: .quiet) { onCancel() }
                 }
                 .padding(Theme.s5)

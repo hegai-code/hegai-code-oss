@@ -1,16 +1,29 @@
 import SwiftUI
 import CCRemoteKit
 
-/// Cached project-first session navigation, retained throughout drawer gestures.
-struct SessionDrawer: View, Equatable {
+/// Parent drag closures change every tick. Only these presentation inputs
+/// belong to the parent, so the gate compares them and nothing else. The `==`
+/// lives HERE, not on `SessionDrawer`: an Equatable view with its own `==` is
+/// skipped on any @State change the `==` ignores, and closures it stores
+/// (`Binding(get:)` of the remove dialog/alert, the context menu) keep the old
+/// snapshot — the 06.11.2026 ChatView freeze (see `ChatViewGate`). Observation
+/// and local State still invalidate `SessionDrawer` itself.
+struct SessionDrawerGate: View, Equatable {
     let width: CGFloat
     var visible: Bool = true
-    // Parent drag closures change every tick. Only these presentation inputs
-    // belong to the parent; Observation and local State still invalidate this
-    // view when inventory, search, selection or favorites actually change.
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.width == rhs.width && lhs.visible == rhs.visible
     }
+
+    var body: some View { SessionDrawer(width: width, visible: visible) }
+}
+
+/// Cached project-first session navigation, retained throughout drawer gestures.
+/// Not Equatable on purpose — see `SessionDrawerGate`.
+struct SessionDrawer: View {
+    let width: CGFloat
+    var visible: Bool = true
     @Environment(CentralClient.self) private var client
     @Environment(Router.self) private var router
     @Environment(AppSettings.self) private var settings
@@ -24,6 +37,10 @@ struct SessionDrawer: View, Equatable {
     @State private var olderOpen = false
     @State private var hiddenOpen = false
     @State private var refreshTask: Task<Void, Never>?
+    /// «Удалить с машины…» из меню проекта: о каком спрашиваем, идёт ли запрос, итог.
+    @State private var removeCandidate: DrawerModel.Project?
+    @State private var removeBusy = false
+    @State private var removeNote: String?
 
     private var selectedProject: DrawerModel.Project? {
         model.corpus.projects.first { $0.id == selectedProjectId }
@@ -48,6 +65,18 @@ struct SessionDrawer: View, Equatable {
         .chatEdgeFade(extraTop: 52, extraBottom: 60)
         .overlay(alignment: .top) { header }
         .overlay(alignment: .bottom) { footer }
+        .confirmationDialog(removeCandidate.map {
+            ProjectAdmin.removeConfirmation(label: $0.title, machineName: $0.machineName)
+        } ?? "", isPresented: Binding(get: { removeCandidate != nil },
+                                      set: { if !$0 { removeCandidate = nil } }),
+                            titleVisibility: .visible, presenting: removeCandidate) { p in
+            Button("Убрать", role: .destructive) { Task { await removeFromMachine(p) } }
+            Button("Отмена", role: .cancel) {}
+        }
+        .alert(removeNote ?? "", isPresented: Binding(get: { removeNote != nil },
+                                                      set: { if !$0 { removeNote = nil } })) {
+            Button("Понятно", role: .cancel) {}
+        }
         .foregroundStyle(Theme.drawerText)
         .background(Theme.drawerBackground.ignoresSafeArea())
         .accessibilityElement(children: .contain)
@@ -325,6 +354,40 @@ struct SessionDrawer: View, Equatable {
             Button { settings.hiddenProjects.insert(project.id) } label: {
                 Label("Скрыть проект", systemImage: "eye.slash")
             }
+        }
+        removeButton(project)
+    }
+
+    /// Тот же путь и те же проверки, что в листе «Проекты» (`ProjectRemoval`). Нельзя —
+    /// пункт неактивен, причина прямо в названии. Папка проекта неизвестна («Без проекта») —
+    /// пункта нет вовсе.
+    @ViewBuilder private func removeButton(_ project: DrawerModel.Project) -> some View {
+        if !project.rootish, let cwd = project.cwd, let first = project.items.first {
+            let reason = ProjectRemoval.blockReason(
+                client: client, machineId: first.machineId, cwd: cwd, label: project.title,
+                live: project.activeCount, origin: nil, originKnown: false)
+            Button(role: .destructive) { removeCandidate = project } label: {
+                Label(reason.map { "Удалить с машины: \($0)" } ?? "Удалить с машины…", systemImage: "trash")
+            }
+            .disabled(reason != nil || removeBusy)
+        }
+    }
+
+    private func removeFromMachine(_ project: DrawerModel.Project) async {
+        guard !removeBusy, let cwd = project.cwd, let machineId = project.items.first?.machineId else { return }
+        removeBusy = true
+        defer { removeBusy = false }
+        do {
+            let r = try await client.removeProject(machineId: machineId, cwd: cwd)
+            if selectedProjectId == project.id { selectedProjectId = nil }
+            if let pending = router.newChatTarget, pending.isWithin(machineId: machineId, root: cwd) {
+                router.newChatTarget = nil
+            }
+            removeNote = r.movedTo.map { "«\(project.title)» — в корзине агента: \($0)" } ?? "«\(project.title)» убран."
+            Haptics.success()
+        } catch {
+            removeNote = ProjectAdmin.describeRemoveError(error.localizedDescription)
+            Haptics.warning()
         }
     }
 

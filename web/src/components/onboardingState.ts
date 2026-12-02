@@ -14,3 +14,16 @@ export function markOnboardingDone(userId: string): void {
   if (!prev.includes(userId)) storageSet(KEY, [...prev, userId].join(','));
 }
 
+
+/** The phone step has no hub-side tick on every hub, so «Готово» on that step
+ *  is remembered here, per person, like the rest of the first-run state. */
+const PHONE_KEY = 'cc-onboarding-phone';
+
+export function phoneStepDone(userId: string): boolean {
+  return storageGet(PHONE_KEY)?.split(',').includes(userId) ?? false;
+}
+
+export function markPhoneStepDone(userId: string): void {
+  const prev = (storageGet(PHONE_KEY) ?? '').split(',').filter(Boolean);
+  if (!prev.includes(userId)) storageSet(PHONE_KEY, [...prev, userId].join(','));
+}

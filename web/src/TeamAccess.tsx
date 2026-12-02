@@ -344,6 +344,14 @@ function AccessAdmin({ selfId }: { selfId: string }) {
     if (reason === null) return;
     void run(`Приостановлен ${displayName(row)}`, () => teamApi.suspend([row.userId], reason.trim() || undefined));
   };
+  const deleteOne = async (row: AccessRow) => {
+    const ok = await askConfirm(
+      `Удалить учётку «${displayName(row)}»?\n\nУчётка, входы, подключённые машины и личная песочница этого человека будут удалены без возможности восстановления; он сразу выйдет из всех команд. Его сессии на чужих машинах останутся у владельцев этих машин. Если он владеет командой с участниками, сначала передайте её другому человеку.`,
+      { confirmLabel: 'Удалить навсегда', danger: true },
+    );
+    if (!ok) return;
+    void run(`Удаляется ${displayName(row)}`, () => teamApi.deleteUser(row.userId));
+  };
   const reactivateOne = (row: AccessRow) =>
     void run(`Возвращён ${displayName(row)}`, () => teamApi.reactivate([row.userId]));
   const removePending = async (p: PreauthorizedEmail) => {
@@ -471,7 +479,10 @@ function AccessAdmin({ selfId }: { selfId: string }) {
                 <button className="btn" disabled={busy} onClick={() => void resetLogin(r)}>Сбросить вход</button>
               )}
               {list === 'active' && <button className="btn" disabled={busy} onClick={() => suspendOne(r)}>Приостановить</button>}
-              {list === 'suspended' && <button className="btn primary" disabled={busy} onClick={() => reactivateOne(r)}>Вернуть</button>}
+              {(list === 'active' || list === 'suspended') && r.userId !== selfId && r.suspendReason !== 'account deletion' && (
+                <button className="btn danger" disabled={busy} onClick={() => void deleteOne(r)}>Удалить…</button>
+              )}
+              {list === 'suspended' && r.suspendReason !== 'account deletion' && <button className="btn primary" disabled={busy} onClick={() => reactivateOne(r)}>Вернуть</button>}
             </div>
           </div>
         ))}

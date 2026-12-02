@@ -22,6 +22,7 @@ const MIN_PASSWORD = 12;
 type Phase =
   | { kind: 'loading' }
   | { kind: 'dead' }
+  | { kind: 'unreachable' }
   | { kind: 'form'; info: LocalSetupBegin }
   | { kind: 'recovery'; codes: string[] }
   | { kind: 'done' };
@@ -40,6 +41,10 @@ function inviteFromHash(): string {
 function finish(setPhase: (p: Phase) => void) {
   if (isIosUa() || isAndroidUa()) setPhase({ kind: 'done' });
   else location.assign('/');
+}
+
+function linkRefused(error: unknown): boolean {
+  return error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 429 && error.status !== 408;
 }
 
 function words(error: unknown): string {
@@ -62,6 +67,7 @@ export function SetupPage({ initialPhase }: { initialPhase?: Phase } = {}) {
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (initialPhase) return;
@@ -72,14 +78,17 @@ export function SetupPage({ initialPhase }: { initialPhase?: Phase } = {}) {
     }
     let live = true;
     if (invite) teamApi.invitePreview(invite).then((p) => live && setInvitedTo(p), () => undefined);
+    setPhase({ kind: 'loading' });
     beginSetup(token).then(
       (info) => live && setPhase({ kind: 'form', info }),
-      () => live && setPhase({ kind: 'dead' }),
+      // Only a refusal of the link itself means «dead». No answer, a 5xx or a
+      // 429 says nothing about the link: offer to ask again.
+      (err) => live && setPhase(linkRefused(err) ? { kind: 'dead' } : { kind: 'unreachable' }),
     );
     return () => {
       live = false;
     };
-  }, [token, invite]);
+  }, [token, invite, attempt]);
 
   const submit = (e: FormEvent, enrolled: boolean) => {
     e.preventDefault();
@@ -120,10 +129,16 @@ export function SetupPage({ initialPhase }: { initialPhase?: Phase } = {}) {
       <p>Она устарела, уже использована или скопирована не целиком. Попросите владельца сервера выдать новую.</p>
       <a className="btn" href="/">На страницу входа</a>
     </>;
+  } else if (phase.kind === 'unreachable') {
+    body = <>
+      <h1>Сервер не ответил</h1>
+      <p>Ссылка может быть в порядке — не удалось её проверить. Проверьте сеть и попробуйте ещё раз.</p>
+      <button className="btn primary" onClick={() => setAttempt((n) => n + 1)}>Повторить</button>
+    </>;
   } else if (phase.kind === 'done') {
     body = <>
       <h1>Готово</h1>
-      <p>Вход настроен. Теперь можно открыть приложение {brand} на этом телефоне или продолжить в браузере.</p>
+      <p>Вход настроен. В приложении {brand} войдите тем же способом: почта, пароль и код из аутентификатора. Или продолжите в браузере.</p>
       <div className="signin-methods">
         <a className="btn primary" href={appConnectLink(location.origin)}>Открыть в приложении</a>
         <button className="btn" onClick={() => location.assign('/')}>Продолжить в браузере</button>

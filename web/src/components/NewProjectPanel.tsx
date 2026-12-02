@@ -5,6 +5,7 @@ import { teamApi } from '../teamApi.js';
 import { teamsOf } from '../shell/workspace.js';
 import { X } from '../icons.js';
 import { NO_HUB, RPC_TIMEOUT } from '../useCentral.js';
+import { errorText } from '../errorText.js';
 
 /** The agent's rule (`shared/src/rpc.ts`, `projects.create`), checked live. */
 export const PROJECT_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -45,9 +46,13 @@ export function describeCreateError(message: string): string {
   if (/already exists/i.test(message)) return 'Проект с таким именем уже есть.';
   if (/limit reached/i.test(message)) return 'На машине уже максимум проектов — уберите один, и место освободится.';
   if (/timed out/i.test(message)) return 'Git не ответил за две минуты — проверьте адрес или попробуйте позже.';
+  if (/clone failed/i.test(message) && /not found|could not read|authentication|terminal prompts disabled|repository .* (does not exist|not found)|403|404/i.test(message)) {
+    return `Не удалось склонировать: репозиторий не найден или приватный. (${message.replace(/^clone failed:\s*/i, '').trim().slice(0, 200)})`;
+  }
+  if (/clone failed/i.test(message)) return `Не удалось склонировать репозиторий. (${message.replace(/^clone failed:\s*/i, '').trim().slice(0, 200)})`;
   if (message === NO_HUB || message === RPC_TIMEOUT || /not connected|rpc timeout/i.test(message)) return 'Машина не ответила — подключение потерялось. Попробуйте ещё раз.';
   if (/Read-only workspace/i.test(message)) return 'В этом пространстве у вас только просмотр — создать проект можно на своей машине.';
-  return message;
+  return errorText(message);
 }
 
 export interface CreatedProject {
@@ -77,6 +82,7 @@ export function NewProjectPanel({
   viewer,
   workspace,
   rpc,
+  defaultMachineId,
   onCreated,
   onClose,
 }: {
@@ -86,16 +92,19 @@ export function NewProjectPanel({
   /** The workspace the socket is scoped to (`central.viewer.workspace`). */
   workspace: WorkspaceSummary | undefined;
   rpc: CentralState['rpc'];
+  /** The machine picked on the start screen right now; wins over the sandbox default. */
+  defaultMachineId?: string;
   onCreated: (p: CreatedProject) => void;
   onClose: () => void;
 }) {
-  const [machineId, setMachineId] = useState(
-    () => (machines.find((m) => m.kind === 'sandbox') ?? machines[0])?.machine.machineId ?? '',
-  );
+  const fallbackMachine = () =>
+    (machines.find((m) => m.machine.machineId === defaultMachineId) ?? machines.find((m) => m.kind === 'sandbox') ?? machines[0])
+      ?.machine.machineId ?? '';
+  const [machineId, setMachineId] = useState(fallbackMachine);
   // A machine that drops offline mid-form takes its option with it.
   useEffect(() => {
     if (!machines.some((m) => m.machine.machineId === machineId)) {
-      setMachineId((machines.find((m) => m.kind === 'sandbox') ?? machines[0])?.machine.machineId ?? '');
+      setMachineId(fallbackMachine());
     }
   }, [machines, machineId]);
   const [name, setName] = useState('');
@@ -234,7 +243,7 @@ export function NewProjectPanel({
             disabled={busy}
             aria-invalid={gitUrl.length > 0 && !urlOk}
           />
-          <small className="np-hint">Только https — у машины нет SSH-ключей. Приватный репозиторий попросит токен уже в сессии.</small>
+          <small className="np-hint">Только https — у машины нет SSH-ключей. Приватный репозиторий так не склонировать: создайте пустой проект и попросите агента склонировать его в сессии.</small>
         </label>
       )}
 

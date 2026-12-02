@@ -966,6 +966,8 @@ fn session_response(
         return no_store(Json(body).into_response());
     }
     let mut response = Json(body).into_response();
+    // Handed to a browser as its sign-in cookie: may create phone pairings.
+    st.workspaces.mark_browser_session(&session);
     response.headers_mut().append(
         header::SET_COOKIE,
         set_cookie_header(

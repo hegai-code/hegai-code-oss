@@ -7,7 +7,6 @@ import CCRemoteKit
 /// the hub to drop them all (WATCH.md §5 `signout`).
 enum LiveActivityTokens {
     private static let key = "liveActivityTokens"
-    private static let pendingKey = "liveActivityPendingSignout"
     /// The hub rejects a signout with more tokens than this.
     static let cap = 32
     static func all() -> [String] { UserDefaults.standard.stringArray(forKey: key) ?? [] }
@@ -21,11 +20,20 @@ enum LiveActivityTokens {
         UserDefaults.standard.set(merged(all(), adding: token), forKey: key)
     }
     static func forget() { UserDefaults.standard.removeObject(forKey: key) }
-    /// Tokens whose signout the hub did not confirm; retried with the next session.
-    static func pending() -> [String] { UserDefaults.standard.stringArray(forKey: pendingKey) ?? [] }
-    static func setPending(_ tokens: [String]) {
-        if tokens.isEmpty { UserDefaults.standard.removeObject(forKey: pendingKey) }
-        else { UserDefaults.standard.set(Array(tokens.suffix(cap)), forKey: pendingKey) }
+    /// Tokens whose signout the hub did not confirm, KEPT WITH THEIR HUB: retried only against
+    /// that hub (`LiveActivitySignoutQueue`), never with whatever session comes next.
+    static func owedTo(hub: String) -> [String] {
+        LiveActivitySignoutQueue.load(UserDefaults.standard).tokens(for: hub)
+    }
+    static func owe(_ tokens: [String], hub: String) {
+        var queue = LiveActivitySignoutQueue.load(UserDefaults.standard)
+        queue.add(tokens, hub: hub)
+        queue.save(UserDefaults.standard)
+    }
+    static func confirmSignout(_ sent: [String], hub: String) {
+        var queue = LiveActivitySignoutQueue.load(UserDefaults.standard)
+        queue.confirm(sent, hub: hub)
+        queue.save(UserDefaults.standard)
     }
 
     /// POST the signout; true on 2xx.
@@ -48,28 +56,56 @@ enum LiveActivityTokens {
 /// (c) revoke the watch session, (d) THEN revoke the phone session itself — so
 /// the signout never races its own bearer's logout. Delivered notifications
 /// leave the lock screen at once. Callers must `client.disconnect()` instead of
-/// `client.signOut()`; this revokes the phone session.
+/// `client.signOut()`; this revokes the phone session. Signing out goes through
+/// `ProfileSwitcher`, which also picks the next server profile.
 enum SignOutCleanup {
-    /// Every path that stores a DIFFERENT session than the current one, or clears
-    /// it, goes through here first (the delivered notifications of the old account
-    /// carry `act` tokens that are credentials; its Live Activity and watch
-    /// registrations must not be inherited). No-op when nothing changes.
+    /// Leaving a server profile WITHOUT signing out of it (switching to another,
+    /// docs/SERVER-PROFILES.md): its Live Activities and delivered notifications go
+    /// (their `act` tokens are credentials of that hub), and the hub is told to drop
+    /// this device's Live Activity tokens. The session itself stays valid and is not
+    /// revoked; the watch simply follows the next active session.
     @MainActor
-    static func retire(hubURL: String, token old: String, replacingWith new: String, client: CentralClient) {
-        guard !old.isEmpty, old != new else { return }
-        run(hubURL: hubURL, token: old)
-        client.disconnect()
+    static func leave(hubURL: String, token: String) {
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        // Persist what is owed to THIS hub BEFORE anything async or forget().
+        LiveActivityTokens.owe(LiveActivityTokens.all(), hub: hubURL)
+        let all = LiveActivityTokens.owedTo(hub: hubURL)
+        LiveActivityTokens.forget()
+        if #available(iOS 17.2, *) {
+            LiveActivityRegistrar.markRetired()
+            Task { @MainActor in await LiveActivityRegistrar.endRetired() }
+        }
+        let base = HegaiAuth.apiBase(hubURL: hubURL)
+        guard !token.isEmpty, let base, !all.isEmpty else { return }
+        let grace = UIKitBackgroundGrace()
+        let held = grace.begin("profile-leave")
+        Task.detached {
+            defer { if let held { grace.end(held) } }
+            if await LiveActivityTokens.sendSignout(tokens: all, base: base, session: token, timeout: 4) {
+                LiveActivityTokens.confirmSignout(all, hub: hubURL)
+            }
+        }
+    }
+
+    /// «Забыть на этом телефоне»: nothing is sent to the hub (it may be unreachable),
+    /// the phone just stops showing what belonged to the profile.
+    @MainActor
+    static func leaveLocal() {
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        LiveActivityTokens.forget()
+        if #available(iOS 17.2, *) {
+            LiveActivityRegistrar.markRetired()
+            Task { @MainActor in await LiveActivityRegistrar.endRetired() }
+        }
     }
 
     @MainActor
     static func run(hubURL: String, token: String) {
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         // Persist the combined list BEFORE anything async or forget(): a kill
-        // mid-flight must not lose tokens the hub still holds.
-        var merged: [String] = []
-        for t in LiveActivityTokens.pending() + LiveActivityTokens.all() where !merged.contains(t) { merged.append(t) }
-        let all = Array(merged.suffix(LiveActivityTokens.cap))
-        if !all.isEmpty { LiveActivityTokens.setPending(all) }
+        // mid-flight must not lose tokens the hub still holds. Kept with this hub.
+        LiveActivityTokens.owe(LiveActivityTokens.all(), hub: hubURL)
+        let all = LiveActivityTokens.owedTo(hub: hubURL)
         LiveActivityTokens.forget()
         // Taken now: the sync that follows the cleared token would delete it first.
         let watch = WatchLink.takeCached()
@@ -86,7 +122,7 @@ enum SignOutCleanup {
             if !token.isEmpty, let base, !all.isEmpty {
                 // Cleared only on a confirmed 2xx; otherwise stays pending.
                 if await LiveActivityTokens.sendSignout(tokens: all, base: base, session: token, timeout: 4) {
-                    LiveActivityTokens.setPending([])
+                    LiveActivityTokens.confirmSignout(all, hub: hubURL)
                 }
             }
             await WatchLink.revoke(record: watch)
@@ -140,11 +176,12 @@ final class LiveActivityRegistrar {
         }
         self.base = base
         session = token
-        let pending = LiveActivityTokens.pending()
+        // Only what THIS hub is owed, with this hub's session: tokens another hub issued are not sent here.
+        let pending = LiveActivityTokens.owedTo(hub: hubURL)
         if !pending.isEmpty {
             tasks.append(Task {
                 if await LiveActivityTokens.sendSignout(tokens: pending, base: base, session: token, timeout: 15) {
-                    LiveActivityTokens.setPending([])
+                    LiveActivityTokens.confirmSignout(pending, hub: hubURL)
                 }
             })
         }

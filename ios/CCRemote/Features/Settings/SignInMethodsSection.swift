@@ -109,7 +109,7 @@ struct SignInMethodsSection: View {
             }
         }
         if data.available.apple, !has.contains("apple") {
-            AppleSignInView(onSignIn: { _ in }, linkSession: settings.token) {
+            AppleSignInView(onSignIn: { _, _ in }, linkSession: settings.token) {
                 note = "Apple привязан — через него теперь можно входить."
                 Haptics.success()
                 Task { await load() }

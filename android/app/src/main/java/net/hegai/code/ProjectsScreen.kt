@@ -13,6 +13,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 import net.hegai.code.core.*
@@ -92,7 +93,10 @@ import net.hegai.code.core.Target
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun CreateProject(state: HubState, model: HubViewModel, onlyMachines: Set<String>?, dismiss: () -> Unit, created: (String, String) -> Unit) {
-    var machineId by rememberSaveable { mutableStateOf("") }
+    val available = state.machines.filter { it.online && it.canControl && (onlyMachines == null || it.machine.machineId in onlyMachines) }
+    var picked by rememberSaveable { mutableStateOf("") }
+    // One available machine is chosen at once; a pick that went offline no longer counts.
+    val machineId = picked.takeIf { id -> available.any { it.machine.machineId == id } } ?: available.singleOrNull()?.machine?.machineId.orEmpty()
     var name by rememberSaveable { mutableStateOf("") }
     var repository by rememberSaveable { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
@@ -101,19 +105,33 @@ import net.hegai.code.core.Target
     ModalBottomSheet(onDismissRequest = dismiss) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp)) {
             Text("Создать проект", style = MaterialTheme.typography.titleLarge)
-            state.machines.filter { it.online && it.canControl && (onlyMachines == null || it.machine.machineId in onlyMachines) }.forEach { machine -> RadioRow(machine.machine.name, machineId == machine.machine.machineId) { machineId = machine.machine.machineId } }
-            OutlinedTextField(name, { name = it.lowercase().take(64) }, label = { Text("Имя папки") }, supportingText = { Text("Латинские буквы, цифры, дефис и подчёркивание") }, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(repository, { repository = it }, label = { Text("Git HTTPS URL · необязательно") }, modifier = Modifier.fillMaxWidth())
+            if (available.isEmpty()) Text(if (onlyMachines != null) "Нет подходящей машины в сети: для OpenCode нужна подключённая машина с OpenCode, где вам разрешено создавать проекты." else "Нет машины в сети, где вам разрешено создавать проекты. Подключите машину или включите её, затем повторите.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+            available.forEach { machine -> RadioRow(machine.machine.name, machineId == machine.machine.machineId, enabled = !busy) { picked = machine.machine.machineId } }
+            OutlinedTextField(name, { name = it.take(64) }, enabled = !busy, label = { Text("Имя папки") },
+                supportingText = { Text(if (NewProject.foldsCase(name)) "Имя будет в нижнем регистре: ${NewProject.folderName(name)}" else "Латинские буквы, цифры, дефис и подчёркивание") }, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(repository, { repository = it }, enabled = !busy, label = { Text("Git HTTPS URL · необязательно") }, modifier = Modifier.fillMaxWidth())
+            val blocker = NewProject.blocker(machineId.isNotBlank(), name, repository)
+            // Grey «Создать» always says why (except while the form is still empty and untouched by a machine pick).
+            if (!busy && blocker != null && available.isNotEmpty()) Text(blocker, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             ErrorNote(error)
-            Button({ scope.launch {
-                busy = true
-                runCatching { model.rpc(machineId, "projects.create", buildJsonObject {
-                    put("name", name); if (repository.isNotBlank()) put("gitUrl", repository.trim()) else put("template", "empty")
-                }) }.onSuccess { result ->
+            Button({ val m = machineId; val folder = NewProject.folderName(name); val git = repository.trim(); scope.launch {
+                busy = true; error = null
+                try {
+                    // The agent lets a clone run up to two minutes (agent/src/project-ops.ts): wait a little longer than it does.
+                    val result = model.rpc(m, "projects.create", buildJsonObject {
+                        put("name", folder); if (git.isNotBlank()) put("gitUrl", git) else put("template", "empty")
+                    }, timeoutMs = if (git.isNotBlank()) 135_000 else 30_000)
                     val cwd = result.string("cwd") ?: result.objectValue("project")?.string("cwd")
-                    if (cwd == null) error = "Проект создан, но путь не получен. Обновите список проектов." else created(machineId, cwd)
-                }.onFailure { error = it.message }; busy = false
-            } }, enabled = !busy && machineId.isNotBlank() && name.matches(Regex("[a-z0-9][a-z0-9._-]{0,63}")) && (repository.isBlank() || repository.startsWith("https://"))) { Text(if (busy) "Создаём…" else "Создать") }
+                    if (cwd == null) { error = "Проект создан, но путь не получен. Обновите список проектов."; model.refreshProjects(force = true) }
+                    else { model.projectCreated(m, cwd); created(m, cwd) }
+                } catch (e: CancellationException) { throw e
+                } catch (e: RequestTimeout) {
+                    // The machine may still be working: say so, and look again later instead of calling it a failure.
+                    error = "Ответ от машины не получен. Клонирование могло продолжиться — проект появится в списке, если всё прошло успешно."
+                    model.refreshProjectsLater()
+                } catch (e: Exception) { error = e.message }
+                busy = false
+            } }, enabled = !busy && blocker == null) { Text(if (busy) "Создаём…" else "Создать") }
         }
     }
 }

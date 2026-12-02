@@ -45,17 +45,21 @@ import net.hegai.code.core.Target
     val showAutomated by model.automated.collectAsStateWithLifecycle()
     val authError by model.authError.collectAsStateWithLifecycle()
     val restoring by model.restoring.collectAsStateWithLifecycle()
+    val pairing by model.pairing.collectAsStateWithLifecycle()
     CompositionLocalProvider(LocalReportOpener provides model::openReport) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        if (!signedIn) LoginScreen(authError, signIn, { model.startTelegram() }, model::connectLocal, model::reviewSignIn, model)
+        if (pairing != null) PairingScreen(model, pairing!!)
+        else if (!signedIn) LoginScreen(authError, signIn, { model.startTelegram() }, model::connectLocal, model::reviewSignIn, model)
         else if (restoring) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { LoadingIndicator() }
         else WorkspaceScreen(if (showAutomated) state else state.copy(machines = state.machines.map { m -> m.copy(sessions = m.sessions.filterNot { it.entrypoint == "sdk-cli" && it.owner == null }) }), model.engine, model::retry, model::logout, model)
     }
     ProposedHubDialog(model, signedIn)
+    PairLinkDialog(model, signedIn)
     TelegramDialog(model)
     PairKeyDialog(model)
     AIDataConsentDialog(model)
     ReportDialog(model)
+    FileOpenDialogs(model)
     }
 }
 
@@ -69,15 +73,44 @@ import net.hegai.code.core.Target
     LaunchedEffect(hubBase) { model.refreshPublicConfig() }
     var developer by rememberSaveable { mutableStateOf(false) }
     var reviewOpen by rememberSaveable { mutableStateOf(false) }
+    var codeOpen by rememberSaveable { mutableStateOf(false) }
+    var scanProblem by remember { mutableStateOf<String?>(null) }
+    val scanQr = scanPairingQr(model) { scanProblem = it }
     var port by rememberSaveable { mutableStateOf("4319") }
     BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
     val compact = maxHeight < 650.dp || androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.3f
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        val adding by model.addingServer.collectAsStateWithLifecycle()
+        if (adding) {
+            Text("Добавить сервер", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Текущий вход сохранён. Войдите на другом сервере или другим аккаунтом — он появится в списке «Мои серверы».", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            OutlinedButton({ model.cancelAddServer() }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Отмена") }
+        }
+        // Several servers and the active one is signed out: the other servers stay one tap away (a way back, not a dead end).
+        val book by model.serverBook.collectAsStateWithLifecycle()
+        if (!adding && book.profiles.size > 1) {
+            Text("Мои серверы", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            book.profiles.forEach { profile ->
+                val current = profile.id == book.activeId
+                val expired = !model.hasSession(profile)
+                OutlinedButton({ if (!current) model.activateProfile(profile.id) }, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !current) {
+                    Text(HubUrl.label(profile.hub) + (profile.label.takeIf { it.isNotBlank() && it != HubUrl.label(profile.hub) }?.let { " · $it" } ?: "") + if (expired) " (вход истёк)" else "", maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                }
+            }
+        }
         HegaiWordmark(Modifier.padding(bottom = 8.dp))
         ProjectArtwork(Modifier.fillMaxWidth().height(if (compact) 124.dp else 230.dp))
         Text("Ваши проекты.\nВсегда рядом.", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.SemiBold)
         Text("Работайте с Claude и Codex. С телефона — на своих машинах.", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(8.dp))
+        // Phone sign-in by QR: the QR names its own server, so these work before the server is chosen.
+        Button(onClick = scanQr, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp), shapes = ButtonDefaults.shapes()) {
+            Icon(Icons.Outlined.QrCodeScanner, null, Modifier.size(20.dp))
+            Spacer(Modifier.width(12.dp))
+            Text("Войти по QR-коду", style = MaterialTheme.typography.titleSmall)
+        }
+        OutlinedButton({ codeOpen = true }, Modifier.fillMaxWidth().heightIn(min = 56.dp)) { Text("Ввести код", style = MaterialTheme.typography.titleSmall) }
+        scanProblem?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
         // Customer hub that has not answered yet: Google/Telegram/review only work on our own hub, so show none of them.
         val configFailed by model.configFailed.collectAsStateWithLifecycle()
         val waitingForHub = !HubUrl.isDefault(hubBase) && publicConfig == null
@@ -87,7 +120,7 @@ import net.hegai.code.core.Target
                 OutlinedButton({ model.refreshPublicConfig() }, Modifier.fillMaxWidth().heightIn(min = 56.dp)) { Text("Повторить", style = MaterialTheme.typography.titleSmall) }
             } else Box(Modifier.fillMaxWidth().heightIn(min = 56.dp), contentAlignment = Alignment.Center) { LoadingIndicator() }
         } else {
-        Button(onClick = signIn, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp), shapes = ButtonDefaults.shapes()) {
+        OutlinedButton(onClick = signIn, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
             Text(if (ownPage) "Войти" else "Войти через Google", style = MaterialTheme.typography.titleSmall)
         }
         if (!ownPage || publicConfig?.telegram == true) OutlinedButton(telegram, Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
@@ -95,14 +128,14 @@ import net.hegai.code.core.Target
             Spacer(Modifier.width(12.dp))
             Text("Войти через Telegram", style = MaterialTheme.typography.titleSmall)
         }
-        // Store reviewers cannot use Google or Telegram; release builds keep this on purpose (it is our hub's door).
-        if (!ownPage) TextButton({ reviewOpen = true }, Modifier.align(Alignment.CenterHorizontally)) {
+        // Store reviewers cannot use Google or Telegram; this door exists only on our own hub, never on a customer's server.
+        if (!ownPage && HubUrl.isDefault(hubBase)) TextButton({ reviewOpen = true }, Modifier.align(Alignment.CenterHorizontally)) {
             Text("Вход для проверки (Google Play)", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         }
         // Customers who run their own hub choose it before signing in (iOS: Settings → hub URL).
         TextButton({ serverOpen = true }, Modifier.align(Alignment.CenterHorizontally)) {
-            Text(if (HubUrl.isDefault(hubBase)) "Другой сервер" else "Сервер: ${HubUrl.label(hubBase)}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(if (HubUrl.isDefault(hubBase)) "Свой сервер" else "Сервер: ${HubUrl.label(hubBase)}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Text("hegai.code · ${BuildConfig.VERSION_NAME}", Modifier.align(Alignment.CenterHorizontally), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -116,6 +149,7 @@ import net.hegai.code.core.Target
     }
     }
     if (reviewOpen) ReviewSignInDialog(review) { reviewOpen = false }
+    if (codeOpen) PairingCodeDialog(model) { codeOpen = false }
     if (serverOpen) HubServerDialog(model, signedIn = false) { serverOpen = false }
 }
 
@@ -153,6 +187,10 @@ import net.hegai.code.core.Target
 @Composable private fun WorkspaceContent(state: HubState, engine: HubEngine, retry: () -> Unit, logout: () -> Unit, model: HubViewModel?) {
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    val trouble = model?.connectTrouble?.collectAsStateWithLifecycle()?.value == true
+    val hubLabel = model?.hubBase?.collectAsStateWithLifecycle()?.value?.let(HubUrl::label).orEmpty()
+    // With several server profiles the active server's host rides in the bar (the start bar has the quick switcher too).
+    val severalServers = (model?.serverBook?.collectAsStateWithLifecycle()?.value?.profiles?.size ?: 0) > 1
     var settings by rememberSaveable { mutableStateOf(false) }
     var inbox by rememberSaveable { mutableStateOf(false) }
     var team by rememberSaveable { mutableStateOf(false) }
@@ -244,11 +282,12 @@ import net.hegai.code.core.Target
                 },
                 subtitle = {
                     val machine = state.machine
-                    if (machine != null && !isStart && density.fontScale <= 1.3f) Text(listOfNotNull(state.target?.project?.takeIf(String::isNotBlank), machine.machine.name + if (machine.online) "" else " · офлайн").joinToString(" · "),
+                    if (machine != null && !isStart && density.fontScale <= 1.3f) Text(listOfNotNull(hubLabel.takeIf { severalServers && it.isNotBlank() }, state.target?.project?.takeIf(String::isNotBlank), machine.machine.name + if (machine.online) "" else " · офлайн").joinToString(" · "),
                         maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 },
                 navigationIcon = { IconButton({ scope.launch { drawer.open() } }) { Icon(Icons.Outlined.Menu, "Открыть меню") } },
                 actions = {
+                    if (isStart && model != null) ServerSwitcher(model)
                     if (isStart && model != null) WorkspaceSwitcher(state, model)
                     if (isStart) IconButton({ settings = true }, Modifier.semantics { contentDescription = "Настройки" }) { AccountAvatar(state.viewer?.fullName ?: state.viewer?.email ?: "Аккаунт", Modifier) }
                     else FilledTonalIconButton(newChat, enabled = state.activeAccess, shapes = IconButtonDefaults.shapes()) { Icon(Icons.Outlined.Edit, "Новый чат") }
@@ -259,12 +298,14 @@ import net.hegai.code.core.Target
             )
             AnimatedVisibility(state.connection != Connection.READY) {
                 Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+                  Column {
                     Row(Modifier.padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (state.connection != Connection.DISCONNECTED) LoadingIndicator(Modifier.size(28.dp))
-                        Text(when (state.connection) { Connection.CONNECTING -> "Подключение…"; Connection.SYNCING -> "Синхронизация…"; else -> "Нет соединения" },
+                        Text(when (state.connection) { Connection.CONNECTING -> "Подключение…"; Connection.SYNCING -> "Синхронизация…"; else -> if (trouble) "Нет связи с сервером $hubLabel" else "Нет соединения" },
                             Modifier.weight(1f).padding(horizontal = 8.dp), style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         IconButton(retry) { Icon(Icons.Outlined.Refresh, "Повторить подключение") }
                     }
+                  }
                 }
             }
             if (model != null) TelegramAccountBanner(model, state.viewer?.userId)
@@ -289,7 +330,9 @@ import net.hegai.code.core.Target
                     if (state.target != null) EnhancedComposer(state, engine, model)
                     else Spacer(Modifier.height(16.dp))
                 } else {
-                    Transcript(state, Modifier.weight(1f), engine::refresh, model)
+                    CompositionLocalProvider(LocalFileLinks provides rememberFileLinkHandler(state, model)) {
+                        Transcript(state, Modifier.weight(1f), engine::refresh, model)
+                    }
                     if (state.locked && model != null) LockedBanner(state.machine?.machine?.name) { model.requestPair(state.target?.machineId, state.machine?.machine?.name) }
                     if (!imeOpen) state.rateLimit?.let { Text(it, Modifier.padding(horizontal = 20.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
                     if (!imeOpen && state.turnIdle && state.background.isNotEmpty()) Text("В фоне: " + state.background.joinToString { it.description }, Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall)
@@ -366,11 +409,18 @@ private fun working(state: HubState, machineId: String, sessionId: String?) =
     state.runs.any { it.machineId == machineId && it.sessionId == sessionId && it.state == "working" } ||
         state.machines.firstOrNull { it.machine.machineId == machineId }?.sessions?.any { it.sessionId == sessionId && it.liveStatus == "busy" } == true
 
+/** Every (machine, session) `working` would answer true for, as `"<machineId>\u0000<sessionId>"`. */
+private fun workingKeys(state: HubState): Set<String> = HashSet<String>().apply {
+    state.runs.filter { it.state == "working" }.forEach { add("${it.machineId}\u0000${it.sessionId}") }
+    state.machines.forEach { m -> m.sessions.filter { it.liveStatus == "busy" }.forEach { add("${m.machine.machineId}\u0000${it.sessionId}") } }
+}
+
 /** Real work and recent history; ownership and automation filtering come from drawerProjects. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable private fun StartActive(state: HubState, projects: List<DrawerProject>, modifier: Modifier, open: (Target) -> Unit) {
-    val running = projects.flatMap { p -> p.sessions.filter { working(state, p.machine.machine.machineId, it.sessionId) }.map { p to it } }
-    val recent = projects.flatMap { p -> p.sessions.filterNot { working(state, p.machine.machine.machineId, it.sessionId) }.map { p to it } }
+    val busy = remember(state.runs, state.machines) { workingKeys(state) }
+    val running = projects.flatMap { p -> p.sessions.filter { "${p.machine.machine.machineId}\u0000${it.sessionId}" in busy }.map { p to it } }
+    val recent = projects.flatMap { p -> p.sessions.filterNot { "${p.machine.machine.machineId}\u0000${it.sessionId}" in busy }.map { p to it } }
         .sortedByDescending { it.second.lastModified }.take(6)
     LazyColumn(modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item("hero") {
@@ -417,7 +467,7 @@ private fun working(state: HubState, machineId: String, sessionId: String?) =
                 ProjectAvatar(projectName(project), project.id, 36.dp)
                 Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                     Text(state.titleFor(project.machine.machine.machineId, session).ifBlank { "Без названия" }, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text(projectName(project) + " · " + project.machine.machine.name + if (project.machine.online) "" else " · офлайн", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(projectName(project) + " · " + project.machine.machine.name + (if (project.machine.online) "" else " · офлайн") + (if (session.archived) " · архив" else ""), Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Icon(Icons.Outlined.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -529,9 +579,15 @@ private data class DrawerProject(val id: String, val machine: Machine, val cwd: 
  * time (createdAt, else lastModified) newest first, then id. Sorting by the last change made the drawer
  * jump on every message. An open editor (livePid) alone is not «working». */
 private fun drawerProjects(state: HubState, automated: Boolean, search: String): List<DrawerProject> {
-    fun waiting(machine: Machine, session: Session) = state.runs.any { it.machineId == machine.machine.machineId && it.sessionId == session.sessionId && (it.state == "needs_attention" || it.state == "error") }
+    // Looked up once, not per comparison: a sort over hundreds of sessions called `working` (a scan of every run and
+    // every session of the machine) O(n log n) times on the main thread — the ANR seen 27.11.2026 on a large account.
+    val waitingKeys = state.runs.filter { it.state == "needs_attention" || it.state == "error" }.mapTo(HashSet()) { "${it.machineId}\u0000${it.sessionId}" }
+    val workingKeys = workingKeys(state)
     fun created(s: Session) = s.createdAt ?: s.lastModified
-    fun rank(machine: Machine, s: Session) = if (waiting(machine, s)) 2 else if (working(state, machine.machine.machineId, s.sessionId)) 1 else 0
+    fun rank(machine: Machine, s: Session): Int {
+        val k = "${machine.machine.machineId}\u0000${s.sessionId}"
+        return if (k in waitingKeys) 2 else if (k in workingKeys) 1 else 0
+    }
     return state.machines.flatMap { machine ->
         machine.sessions.filter { state.isMine(machine, it) && (automated || !it.automated) }
             .filter { search.isBlank() || "${state.titleFor(machine.machine.machineId, it)} ${it.title} ${it.project} ${it.cwd} ${machine.machine.name}".contains(search.trim(), ignoreCase = true) }
@@ -558,7 +614,8 @@ private fun drawerProjects(state: HubState, automated: Boolean, search: String):
             if (cwd.isNotBlank() && machine.online && (machine.canStart || machine.canControl)) IconButton({ select(Target(machine.machine.machineId, cwd)) }) { Icon(Icons.Outlined.Add, "Новый чат в проекте") }
             ProjectRemoveMenu(state, machine, cwd, projectName(project), sorted)
         }
-        val shown = if (searching) sorted else sorted.filterIndexed { i, it -> i < 4 || working(state, machine.machine.machineId, it.sessionId) }
+        val busy = remember(state.runs, state.machines) { workingKeys(state) }
+        val shown = if (searching) sorted else sorted.filterIndexed { i, it -> i < 4 || "${machine.machine.machineId}\u0000${it.sessionId}" in busy }
         shown.forEach { session -> SessionItem(machine, session, state, select) }
         if (!searching && sorted.size > 4) TextButton(open, Modifier.padding(start = 4.dp)) { Text("Все сессии · ${sorted.size}") }
     }
@@ -589,7 +646,10 @@ private fun projectName(project: DrawerProject) = project.sessions.firstOrNull()
         label = { Text(state.titleFor(machine.machine.machineId, session).ifBlank { "Без названия" }, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         selected = selected,
         onClick = { select(Target(machine.machine.machineId, session.cwd.orEmpty(), session.sessionId, session.title, session.source)) },
-        badge = { SessionDeleteMenu(state, machine, session) },
+        badge = { Row(verticalAlignment = Alignment.CenterVertically) {
+            if (session.archived) Text("архив", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            SessionDeleteMenu(state, machine, session)
+        } },
         icon = if (busy) { { LoadingIndicator(Modifier.size(24.dp)) } } else if (state.unread(machine.machine.machineId, session.sessionId)) { { Icon(Icons.Outlined.MarkChatUnread, "Непрочитано") } } else null,
         modifier = Modifier.heightIn(min = 48.dp),
         colors = NavigationDrawerItemDefaults.colors(unselectedContainerColor = androidx.compose.ui.graphics.Color.Transparent, selectedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
@@ -724,10 +784,10 @@ private fun projectName(project: DrawerProject) = project.sessions.firstOrNull()
     var failure by remember(base) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     AlertDialog(onDismissRequest = { if (!busy) model.dismissProposedHub() },
-        title = { Text("Подключиться к серверу ${HubUrl.label(base)}?", fontWeight = FontWeight.SemiBold) },
+        title = { Text(if (signedIn) "Добавить сервер ${HubUrl.label(base)}?" else "Подключиться к серверу ${HubUrl.label(base)}?", fontWeight = FontWeight.SemiBold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (signedIn) Text("Вы выйдете из аккаунта на ${HubUrl.label(current)}.", style = MaterialTheme.typography.bodyMedium)
+                if (signedIn) Text("Сервер будет добавлен к вашим серверам. Вход на ${HubUrl.label(current)} сохранится.", style = MaterialTheme.typography.bodyMedium)
                 failure?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             }
@@ -736,7 +796,7 @@ private fun projectName(project: DrawerProject) = project.sessions.firstOrNull()
             TextButton({
                 busy = true; failure = null
                 scope.launch { val message = model.switchHub(base); busy = false; if (message == null) model.dismissProposedHub() else failure = message }
-            }, enabled = !busy) { Text("Подключиться") }
+            }, enabled = !busy) { Text(if (signedIn) "Добавить" else "Подключиться") }
         },
         dismissButton = { TextButton({ model.dismissProposedHub() }, enabled = !busy) { Text("Отмена") } })
 }

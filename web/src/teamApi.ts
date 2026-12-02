@@ -1,4 +1,5 @@
 import { ApiError, apiJson } from './api.js';
+import { signInLabelRu } from './labelText.js';
 import { forgetTelegramSignIn } from './telegramLogin.js';
 import { LAST_ROUTE_KEY, RESTORE_PAUSED } from './router.js';
 import { storageRemove } from './storage.js';
@@ -71,7 +72,10 @@ export const teamApi = {
       }
     }),
   /** Where this person is signed in («Где я вошёл»). */
-  sessions: () => apiJson<{ sessions: SignInSession[] }>('/api/auth/sessions'),
+  sessions: () =>
+    apiJson<{ sessions: SignInSession[] }>('/api/auth/sessions').then((r) => ({
+      sessions: r.sessions.map((s) => ({ ...s, label: signInLabelRu(s.label) ?? s.label })),
+    })),
   revokeSession: (id: string) => apiJson<{ revoked: boolean }>('/api/auth/sessions/revoke', { method: 'POST', body: JSON.stringify({ id }) }),
   revokeOtherSessions: () => apiJson<{ revoked: number }>('/api/auth/sessions/revoke-others', { method: 'POST', body: '{}' }),
   /** Delete the caller's own account on the hub — every session token dies
@@ -157,6 +161,9 @@ export const teamApi = {
     apiJson<{ removed: boolean; email: string }>('/api/admin/access/revoke', { method: 'POST', body: JSON.stringify({ email }) }),
   suspend: (userIds: string[], reason?: string) =>
     apiJson<void>('/api/admin/access/suspend', { method: 'POST', body: JSON.stringify(reason ? { userIds, reason } : { userIds }) }),
+  /** Platform admin deletes a person's account (the same erasure as the person's own). */
+  deleteUser: (userId: string) =>
+    apiJson<{ status: string }>(`/api/admin/users/${encodeURIComponent(userId)}/delete`, { method: 'POST', body: JSON.stringify({ confirm: 'DELETE' }) }),
   reactivate: (userIds: string[]) =>
     apiJson<void>('/api/admin/access/reactivate', { method: 'POST', body: JSON.stringify({ userIds }) }),
   // ---- external edition: which agent build the hub hands out ------------------

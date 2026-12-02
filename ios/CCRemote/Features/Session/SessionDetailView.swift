@@ -242,11 +242,14 @@ private struct SessionDetailBody: View, Equatable {
         // над экраном» — самый честный шов, который здесь есть.
         // Ящик обновляется до чтения чего-либо ниже: тот же проход body.
         let _ = factsBox.set(facts)
+        let fileSource = session?.cwd.map { FilePreviewSource(machineId: machineId, cwd: $0) }
         presentations(core)
             .environment(\.transcriptImageSource, TranscriptImageSource(machineId: machineId, sessionId: sessionId,
                                                                       source: isCodex ? "codex" : "claude"))
             // Папка сессии — от неё читаются файлы, которые назвал ответ.
-            .environment(\.filePreviewSource, session?.cwd.map { FilePreviewSource(machineId: machineId, cwd: $0) })
+            .environment(\.filePreviewSource, fileSource)
+            // Тап по ссылке или чипу файла — скачать и открыть (`FileOpen.swift`).
+            .modifier(FileLinkOpening(source: fileSource))
     }
 
     private var core: some View {

@@ -3,6 +3,7 @@ import { CopyButton } from './components/CopyButton.js';
 import { apiJsonOrNull } from './api.js';
 import { googleStartHref } from './lib.js';
 import { TelegramSignInButton } from './components/TelegramSignIn.js';
+import { usePublicConfig } from './publicConfig.js';
 
 /** Shape of GET /api/llm-access. The server returns only the caller's own key. */
 type Access = {
@@ -146,6 +147,7 @@ ${models}
 }
 
 export function AccessPage() {
+  const brand = usePublicConfig()?.brandName ?? 'Hegai Code';
   const [state, setState] = useState<'loading' | 'anon' | 'badLink' | 'ready'>('loading');
   const [access, setAccess] = useState<Access | null>(null);
   const [revealed, setRevealed] = useState(false);
@@ -201,7 +203,7 @@ export function AccessPage() {
   const prompt = useMemo(() => (access?.hasAccess ? agentPrompt(access) : ''), [access]);
 
   const nav = <nav className="install-nav">
-    <a className="install-brand" href="/">heg<b>ai</b> remote</a>
+    <a className="install-brand" href="/">{brand}</a>
     {state === 'anon' && <a className="btn" href={googleStartHref()}>Войти через Google</a>}
   </nav>;
 
@@ -216,7 +218,7 @@ export function AccessPage() {
       <h1>Ссылка недействительна</h1>
       <p>
         Эта ссылка больше не работает или скопирована не целиком. Проверьте, что
-        адрес скопирован полностью, — если не помогло, напишите Владельцу за новой.
+        адрес скопирован полностью, — если не помогло, попросите у администратора новую.
       </p>
     </header>
   </main>;
@@ -250,8 +252,8 @@ export function AccessPage() {
       : access?.reason === 'waitlist'
         ? { h: 'Ключ появится вместе с активацией', p: <>Вы в списке. Доступ открываем руками — когда дойдёт очередь, эта страница покажет команду установки, а мы напишем в Telegram.</> }
         : access?.reason === 'suspended'
-          ? { h: 'Доступ приостановлен', p: <>Ключ к шлюзу выключен, код и память остаются вашими. Напишите Владельцу — включим на час, чтобы забрать.</> }
-          : { h: 'Доступ пока не выдан', p: <>Ваша учётная запись {access?.email ? <b>{access.email}</b> : null} распознана, но ключ к шлюзу моделей для неё ещё не создан. Доступ выдаётся точечно — напишите Владельцу, если он вам нужен.</> };
+          ? { h: 'Доступ приостановлен', p: <>Ключ к шлюзу выключен, код и память остаются вашими. Напишите администратору — доступ включат на время, чтобы забрать.</> }
+          : { h: 'Доступ пока не выдан', p: <>Ваша учётная запись {access?.email ? <b>{access.email}</b> : null} распознана, но ключ к шлюзу моделей для неё ещё не создан. Доступ выдаётся точечно — напишите администратору, если он вам нужен.</> };
     return <main className="install-page">
       {nav}
       <header className="install-hero">
@@ -259,7 +261,7 @@ export function AccessPage() {
         <h1>{hero.h}</h1>
         <p>{hero.p}</p>
       </header>
-      <footer className="install-footer"><span>Hegai Code</span><a href="/">Открыть рабочее пространство</a></footer>
+      <footer className="install-footer"><span>{brand}</span><a href="/">Открыть рабочее пространство</a></footer>
     </main>;
   }
 
@@ -372,6 +374,6 @@ export function AccessPage() {
       <div className="install-actions"><CopyButton text={prompt} label="Скопировать промпт целиком" /></div>
     </div>
     </section>
-    <footer className="install-footer"><span>Hegai Code</span><a href="/">Открыть рабочее пространство</a></footer>
+    <footer className="install-footer"><span>{brand}</span><a href="/">Открыть рабочее пространство</a></footer>
   </main>;
 }

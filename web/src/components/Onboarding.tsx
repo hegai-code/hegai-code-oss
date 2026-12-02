@@ -1,11 +1,15 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { ViewerContext } from '@cc-remote/shared';
 import type { CentralState } from '../useCentral.js';
 import { Check } from '../icons.js';
 import { ConnectMachine } from './ConnectMachine.js';
+import { PairPhone } from './PairPhone.js';
 import { PhoneApps, usePhonePromise } from './PhoneApps.js';
 import { RuntimeRows } from './RuntimeRows.js';
 import { AgentOffer } from './AgentOffer.js';
+import { teamApi } from '../teamApi.js';
+import { markPhoneStepDone, phoneStepDone } from './onboardingState.js';
+import { codexOnGateway } from './runtimeChips.js';
 import { declineShellAgent, machineHasLogin, useMachinePick } from './useMachinePick.js';
 
 /**
@@ -32,7 +36,22 @@ export function Onboarding({ central, viewer, onFinish, initialStep = 0 }: {
   const online = own.filter((m) => m.online);
   const hasMachine = online.length > 0;
   const signedIn = own.some((m) => machineHasLogin(central, m) && hasLoginReport(central, m));
-  const done = [hasMachine, signedIn, false];
+  const userId = (viewer ?? central.viewer)?.userId;
+  // A phone counts once the hub lists a mobile sign-in («Где я вошёл» carries
+  // the app's label), or once the person pressed «Готово» on that step.
+  const [phoneSignedIn, setPhoneSignedIn] = useState(false);
+  const [phoneMarked, setPhoneMarked] = useState(() => (userId ? phoneStepDone(userId) : false));
+  useEffect(() => {
+    let live = true;
+    teamApi.sessions().then(
+      (r) => { if (live) setPhoneSignedIn(r.sessions.some((s) => /^приложение · (iOS|Android)$/.test(s.label ?? ''))); },
+      () => {},
+    );
+    return () => { live = false; };
+  }, []);
+  // «Общий шлюз»: a machine whose Codex already runs on this hub's gateway.
+  const gateway = own.some((m) => codexOnGateway(central.runtimes[m.machine.machineId] ?? m.runtimes));
+  const done = [hasMachine, signedIn, phoneSignedIn || phoneMarked];
   const last = step === STEPS.length - 1;
   return (
     <div className="onb">
@@ -56,8 +75,8 @@ export function Onboarding({ central, viewer, onFinish, initialStep = 0 }: {
         </div>
         <section className="onb-card">
           {step === 0 && <StepMachine central={central} viewer={viewer} pick={pick} />}
-          {step === 1 && <StepRuntimes central={central} machineId={machineId} machineName={machine?.machine.name} online={machine?.online === true} own={own.length} pick={pick} />}
-          {step === 2 && <StepPhone />}
+          {step === 1 && <StepRuntimes central={central} machineId={machineId} machineName={machine?.machine.name} online={machine?.online === true} own={own.length} pick={pick} gateway={gateway} />}
+          {step === 2 && <StepPhone onPaired={() => { if (userId) markPhoneStepDone(userId); setPhoneMarked(true); }} />}
         </section>
         <div className="onb-nav">
           <button className="btn onb-skip" onClick={() => {
@@ -68,7 +87,7 @@ export function Onboarding({ central, viewer, onFinish, initialStep = 0 }: {
           <span className="onb-nav-gap" />
           {step > 0 && <button className="btn" onClick={() => setStep(step - 1)}>Назад</button>}
           {last
-            ? <button className="btn primary" onClick={onFinish}>Готово</button>
+            ? <button className="btn primary" onClick={() => { if (userId) markPhoneStepDone(userId); setPhoneMarked(true); onFinish(); }}>Готово</button>
             : <button className="btn primary" onClick={() => setStep(step + 1)}>Дальше</button>}
         </div>
       </div>
@@ -150,7 +169,8 @@ function StepMachine({ central, viewer, pick }: { central: CentralState; viewer?
   );
 }
 
-function StepRuntimes({ central, machineId, machineName, online, own, pick }: {
+function StepRuntimes({ central, machineId, machineName, online, own, pick, gateway }: {
+  gateway: boolean;
   central: CentralState;
   machineId?: string;
   machineName?: string;
@@ -161,7 +181,7 @@ function StepRuntimes({ central, machineId, machineName, online, own, pick }: {
   return (
     <>
       <h1 className="onb-title">Войдите в Claude и Codex</h1>
-      <p className="onb-lead">Подписка ваша, общего ключа нет: лимиты тратите только вы.</p>
+      <p className="onb-lead">{gateway ? 'На этом сервере есть общий шлюз — можно начать без своей подписки.' : 'Подписка ваша, общего ключа нет: лимиты тратите только вы.'}</p>
       {machineId ? (
         <>
           {own > 1 ? (
@@ -187,12 +207,13 @@ function StepRuntimes({ central, machineId, machineName, online, own, pick }: {
   );
 }
 
-function StepPhone() {
+function StepPhone({ onPaired }: { onPaired: () => void }) {
   const { notifications } = usePhonePromise();
   return (
     <>
       <h1 className="onb-title">Телефон</h1>
       <p className="onb-lead">{notifications ? 'Нужен, только если хотите отвечать агенту и получать уведомления с телефона — шаг можно пропустить.' : 'Нужен, чтобы отвечать агенту с телефона — шаг можно пропустить.'}</p>
+      <PairPhone onIssued={onPaired} />
       <PhoneApps />
     </>
   );

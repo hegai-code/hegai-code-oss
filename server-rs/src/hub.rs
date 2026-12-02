@@ -7149,7 +7149,13 @@ impl Hub {
             // The agent remains the single writer until an explicit `close`, a
             // terminal run_status, a yield, or an agent disconnect.
             detach_browser_from_runs(&mut self.runs, conn);
-            self.pending_rpc.retain(|_, p| p.conn != conn);
+            // A delete in flight stays: its answer is what tombstones the
+            // session (`confirm_user_deleted`) or takes the mark back. Dropped
+            // with the socket (a phone backgrounded mid-delete), the agent's
+            // «ok» matched nothing, and the session stayed listed although its
+            // file was gone. The reply to a closed socket is simply not sent.
+            self.pending_rpc
+                .retain(|_, p| p.conn != conn || p.deleting.is_some());
             // Nobody else can finish these: free the agent's upload slots now
             // rather than at its ten-minute sweep. The answers match no request
             // and are dropped.

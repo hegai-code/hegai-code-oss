@@ -33,10 +33,20 @@ fun roleLabel(value: String?) = when(value) { "owner" -> "Владелец"; "ma
     var loading by remember { mutableStateOf(false) }
     var invitation by remember { mutableStateOf<JsonObject?>(null) }
     var email by rememberSaveable { mutableStateOf("") }
+    var invitedTelegram by remember { mutableStateOf<String?>(null) }
+    val publicConfig by model.publicConfig.collectAsStateWithLifecycle()
+    // A cold start with a saved session skips the sign-in screen, the only other place that loads it.
+    LaunchedEffect(Unit) { if (model.publicConfig.value == null) model.refreshPublicConfig() }
+    // «@username» works only where Telegram sign-in is on, on a self-hosted hub (as in the web client).
+    val telegramInvites = publicConfig?.let { it.edition == "external" && it.telegram } == true
+    val inviteTarget = InviteTarget.parse(email).takeIf { it !is InviteTarget.Telegram || telegramInvites }
     var inviteRole by rememberSaveable { mutableStateOf("member") }
     var publish by remember { mutableStateOf(false) }
     var member by remember { mutableStateOf<JsonObject?>(null) }
     var remove by remember { mutableStateOf<JsonObject?>(null) }
+    var roleChange by remember { mutableStateOf<Pair<JsonObject, String>?>(null) }
+    var removePerson by remember { mutableStateOf<JsonObject?>(null) }
+    var leave by remember { mutableStateOf(false) }
     var invitationToken by rememberSaveable { mutableStateOf("") }
     var adminName by rememberSaveable { mutableStateOf("") }
     var assignmentTarget by remember { mutableStateOf("") }
@@ -61,6 +71,7 @@ fun roleLabel(value: String?) = when(value) { "owner" -> "Владелец"; "ma
                         ValueRow("Ваша роль", roleLabel(workspace.role))
                         ValueRow("Подключённых машин", state.machines.count { it.online }.toString())
                         ValueRow("Активных сессий", state.runs.count { it.state == "working" }.toString())
+                        if (!owner && workspace.kind != "personal") TextButton({ leave = true }) { Text("Покинуть команду", color = MaterialTheme.colorScheme.error) }
                     } }
                     items(state.machines) { machine -> Section(machine.machine.name) {
                         Text(if (machine.online) "В сети" else "Не в сети")
@@ -79,22 +90,32 @@ fun roleLabel(value: String?) = when(value) { "owner" -> "Владелец"; "ma
                 }
                 1 -> {
                     if (owner) item { Section("Пригласить участника") {
-                        OutlinedTextField(email, { email = it }, label = { Text("Email") }, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(email, { email = it }, label = { Text(if (telegramInvites) "E-mail или @telegram" else "E-mail") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                            isError = email.isNotBlank() && inviteTarget == null,
+                            supportingText = { if (email.isNotBlank() && inviteTarget == null) Text(if (telegramInvites) "Введите e-mail или @username в Telegram" else "Введите корректный e-mail") })
                         listOf("member", "manager").filter { !workspace.selfServe || it == "member" }.forEach { value -> RadioRow(roleLabel(value), inviteRole == value) { inviteRole = value } }
-                        Button({ scope.launch { runCatching {
-                            model.api("$base/invitations", "POST", buildJsonObject { put("email", email.trim()); put("role", inviteRole) })
-                        }.onSuccess { invitation = it; email = "" }.onFailure { error = it.message } } }, enabled = email.contains('@')) { Text("Создать приглашение") }
+                        Button({ val target = inviteTarget ?: return@Button; scope.launch { runCatching {
+                            model.api("$base/invitations", "POST", buildJsonObject {
+                                when (target) { is InviteTarget.Email -> put("email", target.email); is InviteTarget.Telegram -> put("telegram", target.username) }
+                                put("role", inviteRole)
+                            })
+                        }.onSuccess { invitation = it; invitedTelegram = (target as? InviteTarget.Telegram)?.username; email = ""; error = null }.onFailure { error = it.message } } }, enabled = inviteTarget != null) { Text("Создать приглашение") }
                         invitation?.let { value ->
+                            val tg = invitedTelegram
+                            val bot = value.string("botUrl")?.takeIf { it.isNotBlank() }
                             val setup = value.string("setupUrl")?.takeIf { it.isNotBlank() }
-                            val link = InviteLink.build(hubBase, value.string("token"), setup)
-                            if (link == null) Text("Приглашение создано") else {
-                                SelectionContainer { Text(link, fontFamily = HegaiTokens.Mono, style = MaterialTheme.typography.bodyMedium) }
-                                Text(if (setup != null) "Ссылка одноразовая: по ней человек задаст пароль и код аутентификатора и сразу попадёт в команду. Письмо сервер не отправляет — перешлите ссылку сами."
-                                    else "Ссылка одноразовая: человек входит с той же почтой и попадает в команду. Письмо сервер не отправляет — перешлите ссылку сами.",
-                                    style = MaterialTheme.typography.bodyMedium)
+                            val text = if (tg != null) "Откройте приложение Hegai Code → «Свой сервер» → ${HubUrl.label(hubBase)} → «Войти через Telegram»" + (bot?.let { " ($it)" } ?: "")
+                                else InviteLink.build(hubBase, value.string("token"), setup)
+                            if (text == null) Text("Приглашение создано") else {
+                                SelectionContainer { Text(text, fontFamily = if (tg != null) null else HegaiTokens.Mono, style = MaterialTheme.typography.bodyMedium) }
+                                Text(when {
+                                    tg != null -> "Письмо не уходит. Человек должен войти через Telegram с именем @$tg; приглашение действует 7 дней."
+                                    setup != null -> "Ссылка одноразовая: по ней человек задаст пароль и код аутентификатора и сразу попадёт в команду. Письмо сервер не отправляет — перешлите ссылку сами."
+                                    else -> "Ссылка одноразовая: человек входит с той же почтой и попадает в команду. Письмо сервер не отправляет — перешлите ссылку сами."
+                                }, style = MaterialTheme.typography.bodyMedium)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedButton({ clipboard.setText(androidx.compose.ui.text.AnnotatedString(link)) }) { Text("Скопировать") }
-                                    OutlinedButton({ context.startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain").putExtra(android.content.Intent.EXTRA_TEXT, link), null)) }) { Text("Поделиться") }
+                                    OutlinedButton({ clipboard.setText(androidx.compose.ui.text.AnnotatedString(text)) }) { Text(if (tg != null) "Скопировать текст" else "Скопировать") }
+                                    OutlinedButton({ context.startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain").putExtra(android.content.Intent.EXTRA_TEXT, text), null)) }) { Text("Поделиться") }
                                 }
                             }
                         }
@@ -117,10 +138,7 @@ fun roleLabel(value: String?) = when(value) { "owner" -> "Владелец"; "ma
     member?.let { person -> AlertDialog(onDismissRequest = { member = null }, title = { Text(personName(person)) },
         text = { Column(Modifier.verticalScroll(rememberScrollState())) {
             listOf("member", "manager").filter { !workspace.selfServe || it != "manager" }.forEach { role ->
-                RadioRow(roleLabel(role), person.string("role") == role) { scope.launch {
-                    runCatching { model.api("$base/members/${segment(person.string("userId").orEmpty())}", "PATCH", buildJsonObject { put("role", role) }) }
-                        .onSuccess { member = null; reload() }.onFailure { error = it.message }
-                } }
+                RadioRow(roleLabel(role), person.string("role") == role) { if (person.string("role") != role) roleChange = person to role }
             }
             if (!workspace.selfServe && person.string("role") == "manager") {
                 Text("Назначить участника менеджеру")
@@ -129,7 +147,29 @@ fun roleLabel(value: String?) = when(value) { "owner" -> "Владелец"; "ma
                     model.api("$base/assignments", "POST", buildJsonObject { put("managerUserId", person.string("userId")); put("targetKind", "member"); put("targetId", assignmentTarget) })
                 }.onSuccess { member = null }.onFailure { error = it.message } } }, enabled = assignmentTarget.isNotBlank()) { Text("Назначить") }
             }
+            TextButton({ removePerson = person }) { Text("Убрать из команды", color = MaterialTheme.colorScheme.error) }
         } }, confirmButton = { TextButton({ member = null }) { Text("Закрыть") } }) }
+    roleChange?.let { (person, role) -> AlertDialog(onDismissRequest = { roleChange = null }, title = { Text("Изменить роль?") },
+        text = { Text("${personName(person)}: ${roleLabel(person.string("role"))} → ${roleLabel(role)}.") },
+        confirmButton = { TextButton({ roleChange = null; scope.launch {
+            runCatching { model.api("$base/members/${segment(person.string("userId").orEmpty())}", "PATCH", buildJsonObject { put("role", role) }) }
+                .onSuccess { member = null; reload() }.onFailure { error = it.message }
+        } }) { Text("Изменить") } },
+        dismissButton = { TextButton({ roleChange = null }) { Text("Отмена") } }) }
+    removePerson?.let { person -> AlertDialog(onDismissRequest = { removePerson = null }, title = { Text("Убрать ${personName(person)} из команды?") },
+        text = { Text("Человек потеряет доступ к проектам команды. Вернуться он сможет только по новому приглашению.") },
+        confirmButton = { TextButton({ removePerson = null; scope.launch {
+            runCatching { model.api("$base/members/${segment(person.string("userId").orEmpty())}", "DELETE") }
+                .onSuccess { member = null; reload() }.onFailure { error = it.message }
+        } }) { Text("Убрать", color = MaterialTheme.colorScheme.error) } },
+        dismissButton = { TextButton({ removePerson = null }) { Text("Отмена") } }) }
+    if (leave) AlertDialog(onDismissRequest = { leave = false }, title = { Text("Покинуть «${workspace.name}»?") },
+        text = { Text("Вернуться можно только по новому приглашению.") },
+        confirmButton = { TextButton({ leave = false; val me = state.viewer?.userId; if (me.isNullOrBlank()) { error = "Профиль ещё не загрузился — попробуйте ещё раз."; return@TextButton }; scope.launch {
+            runCatching { model.api("$base/members/${segment(me)}", "DELETE") }
+                .onSuccess { model.retry() }.onFailure { error = it.message }
+        } }) { Text("Покинуть", color = MaterialTheme.colorScheme.error) } },
+        dismissButton = { TextButton({ leave = false }) { Text("Отмена") } })
     if (publish) ShareProject(state, model, base, { publish = false }) { scope.launch { reload() } }
     remove?.let { project -> AlertDialog(onDismissRequest = { remove = null }, title = { Text("Закрыть доступ к проекту?") }, text = { Text("Файлы проекта сохранятся на машине владельца.") },
         confirmButton = { TextButton({ remove = null; scope.launch { runCatching { model.api("$base/projects/${segment(project.string("projectShareId").orEmpty())}", "DELETE"); reload() }.onFailure { error = it.message } } }) { Text("Закрыть доступ") } },

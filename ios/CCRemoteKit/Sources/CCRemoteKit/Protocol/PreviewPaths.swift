@@ -23,6 +23,11 @@ public enum PreviewPaths {
     public static let limit = 6
 
     public static func find(in text: String) -> [String] {
+        find(in: text, extensions: extensions)
+    }
+
+    /// Те же правила разбора для другого набора расширений (чипы файлов — `FileLinks.chipExtensions`).
+    static func find(in text: String, extensions: Set<String>) -> [String] {
         guard text.contains(".") else { return [] }
         var chars = Array(stripURLs(text))
         var hits: [(at: Int, path: String)] = []
@@ -48,7 +53,7 @@ public enum PreviewPaths {
             else { i += 1; continue }
             let stop = c == "]" ? end + 1 : end
             let inner = String(chars[start..<end]).trimmingCharacters(in: .whitespaces)
-            if inner.contains(" "), let path = spanPath(inner) {
+            if inner.contains(" "), let path = spanPath(inner, extensions) {
                 hits.append((i, path))
                 for k in i...stop { chars[k] = " " }
             }
@@ -57,7 +62,7 @@ public enum PreviewPaths {
         // 2. Проза: слова, и один пробел после корневого куска.
         let words = tokens(of: chars)
         for (n, w) in words.enumerated() {
-            guard var path = candidate(w.text) else { continue }
+            guard var path = candidate(w.text, extensions) else { continue }
             var at = w.start
             if !isAbsolute(path), n > 0 {
                 let prev = words[n - 1]
@@ -80,6 +85,9 @@ public enum PreviewPaths {
     public static func isImage(_ path: String) -> Bool {
         imageExtensions.contains(extensionOf(path))
     }
+
+    /// Расширение имени файла в нижнем регистре; пусто, если его нет.
+    public static func fileExtension(_ path: String) -> String { extensionOf(path) }
 
     public static func isAbsolute(_ path: String) -> Bool {
         path.hasPrefix("/") || isWindowsDrive(path)
@@ -136,7 +144,7 @@ public enum PreviewPaths {
 
     /// Весь промежуток — один путь с пробелами? Относительный обязан дойти до
     /// разделителя раньше первого пробела, иначе это фраза, кончающаяся путём.
-    private static func spanPath(_ inner: String) -> String? {
+    private static func spanPath(_ inner: String, _ extensions: Set<String>) -> String? {
         guard inner.count <= 4096, !inner.contains(where: { "<>\"`|*?\n".contains($0) }) else { return nil }
         guard extensions.contains(extensionOf(inner)) else { return nil }
         guard fileName(inner).count > extensionOf(inner).count + 1 else { return nil }
@@ -149,7 +157,7 @@ public enum PreviewPaths {
 
     private static let trailing: Set<Character> = [".", ",", ";", ":", ")", "»", "\"", "'"]
 
-    private static func candidate(_ token: String) -> String? {
+    private static func candidate(_ token: String, _ extensions: Set<String>) -> String? {
         var s = Substring(token)
         // «Скриншот:/tmp/a.png» без пробела: метка до двоеточия не часть пути.
         // Одна буква перед `:` — диск Windows, его оставляем.

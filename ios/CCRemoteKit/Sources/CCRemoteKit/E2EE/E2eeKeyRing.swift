@@ -14,21 +14,56 @@ public protocol E2eeKeyStorage: Sendable {
     func load() -> E2eeStorageRead
     /// False when the blob could not be written (the key is then NOT paired).
     func save(_ json: String) -> Bool
+    /// Removes the stored blob (forgetting a server profile). True when nothing is stored afterwards.
+    func erase() -> Bool
+}
+
+public extension E2eeKeyStorage {
+    /// Storages that cannot delete empty the ring instead.
+    func erase() -> Bool { save("[]") }
 }
 
 /// The Keychain item `e2ee-keyring`: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
 /// never synchronised. One item for the whole ring so a crash cannot leave it half written.
+///
+/// One item PER SERVER PROFILE (`accountName(profile:)`): a profile's private-machine keys are
+/// never read while another profile is active, and erasing one account erases only its own.
 public struct KeychainE2eeStorage: E2eeKeyStorage {
-    static let account = "e2ee-keyring"
-    public init() {}
+    /// The item before profiles existed (and while no profile is active).
+    public static let legacyAccount = "e2ee-keyring"
+    public static func accountName(profile: UUID?) -> String {
+        guard let profile else { return legacyAccount }
+        return legacyAccount + "." + profile.uuidString.lowercased()
+    }
+    let account: String
+    public init(profile: UUID? = nil) { self.account = Self.accountName(profile: profile) }
     public func load() -> E2eeStorageRead {
-        switch KeychainStore.read(account: Self.account) {
+        switch KeychainStore.read(account: account) {
         case .value(let s): return .value(s)
         case .notFound: return .empty
         case .failed: return .failed
         }
     }
-    public func save(_ json: String) -> Bool { KeychainStore.saveThisDeviceOnly(json, account: Self.account) }
+    public func save(_ json: String) -> Bool { KeychainStore.saveThisDeviceOnly(json, account: account) }
+    public func erase() -> Bool { KeychainStore.delete(account: account) }
+}
+
+/// Moves the ring that lived in the one global item into a profile's own item (once, at the
+/// migration to profiles). The legacy item is erased only after the copy is read back intact.
+public enum E2eeRingMigration {
+    public enum Outcome: Equatable, Sendable { case nothingToMove, moved, failed }
+
+    public static func move(from legacy: E2eeKeyStorage, to target: E2eeKeyStorage) -> Outcome {
+        switch legacy.load() {
+        case .empty: return .nothingToMove
+        case .failed: return .failed
+        case .value(let json):
+            // A ring the profile already holds is never overwritten by the old one.
+            if case .value = target.load() { return legacy.erase() ? .moved : .failed }
+            guard target.save(json), target.load() == .value(json) else { return .failed }
+            return legacy.erase() ? .moved : .failed
+        }
+    }
 }
 
 public final class InMemoryE2eeStorage: E2eeKeyStorage, @unchecked Sendable {
@@ -78,7 +113,7 @@ public final class E2eeKeyRing: @unchecked Sendable {
 
     private struct Stored: Codable { var kid: String; var machineId: String; var key: String; var addedAt: Double }
 
-    private let storage: E2eeKeyStorage
+    private var storage: E2eeKeyStorage
     private let lock = NSLock()
     private var keys = E2eeKeys()
     /// Rows this build could not read, kept so a write never drops another
@@ -115,6 +150,17 @@ public final class E2eeKeyRing: @unchecked Sendable {
             }
             keys = next
         }
+    }
+
+    /// Points the ring at another storage (another server profile became active) and reads it.
+    /// Keys of the previous one are dropped from memory, never carried over.
+    public func rebind(storage: E2eeKeyStorage) {
+        lock.lock(); defer { lock.unlock() }
+        self.storage = storage
+        keys = E2eeKeys()
+        unreadable = []
+        blobUnreadable = false
+        load()
     }
 
     /// Read the stored ring again now (the Keychain may have become available).

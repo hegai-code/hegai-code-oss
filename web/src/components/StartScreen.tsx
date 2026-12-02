@@ -32,7 +32,9 @@ import { claudeOff, codexOnGateway, pickRuntime, runtimeGate, runtimeHint } from
 import { RuntimeGate } from './RuntimeGate.js';
 import { useHiddenMachines, useHiddenProjects } from '../appHooks.js';
 import { storageGet, storageRemove, storageSet } from '../storage.js';
-import { askConfirm, showNotice } from '../dialogs.js';
+import { showNotice } from '../dialogs.js';
+import { deleteProjectFromMachine, projectDeleteBlock } from './projects/removeProject.js';
+import { errorTextOf } from '../errorText.js';
 
 /** Draft key prefix for the start screen, keyed by project. `SendToSession`
  *  writes here when it hands paths to a not-yet-existing session. */
@@ -114,14 +116,6 @@ function loadStartRun(key: string): StartSettings {
 /** What the popover slot is showing: the server or the project dropdown of
  *  the bar above the composer, the «Новый проект» form, or «Забрать своё». */
 type Pop = 'machine' | 'project' | 'new' | 'folder' | 'take' | null;
-
-/** The agent's `projects.remove` refusals, in the person's language. */
-function describeRemoveError(message: string): string {
-  if (/session is live/i.test(message)) return 'В проекте идёт сессия — закрой её, потом убирай.';
-  if (/projects root/i.test(message)) return 'Убрать можно только проект из папки проектов на машине.';
-  if (/not found/i.test(message)) return 'Папки уже нет на машине.';
-  return message;
-}
 
 /**
  * The composer, and the one decision it needs: WHERE (the project shelf). Typing a task and sending starts a brand-new
@@ -685,6 +679,17 @@ export function StartScreen({
       : undefined;
   // Anywhere at all to start — the same test as App's `canStartAnywhere`.
   const startable = central.machines.some((m) => m.canControl === true || m.canStart === true);
+  // Nothing can start: the chosen machine is off, or no machine is connected at
+  // all. Said above the composer, and the send is held with the same reason.
+  const anyOnline = central.machines.some((m) => m.online && (m.canControl === true || m.canStart === true));
+  const offlineReason: string | undefined =
+    central.status !== 'open'
+      ? undefined
+      : project && selectedMachine?.online === false
+        ? `Машина ${selectedMachine.machine.name} не в сети.`
+        : !project && !anyOnline
+          ? 'Нет подключённых машин — подключите компьютер.'
+          : undefined;
   const sandbox = who?.access?.sandbox;
   const sandboxPending = !!sandbox && (sandbox.status === 'queued' || sandbox.status === 'running');
 
@@ -803,6 +808,10 @@ export function StartScreen({
       return;
     }
     if (gated) return; // the notice above the composer says what to do
+    if (offlineReason) {
+      setNote(offlineReason);
+      return;
+    }
     if (wt.on && projectIsRepo) {
       void startInWorktree(text);
       return;
@@ -818,7 +827,8 @@ export function StartScreen({
     const first = typed || defaultBranchName(text);
     try {
       let made: { path: string } | undefined;
-      for (const name of typed ? [first] : [first, `${first}-${Math.random().toString(36).slice(2, 5)}`]) {
+      const auto = !typed || typed === defaultBranchName(text);
+      for (const name of auto ? [first, `${first}-${Math.random().toString(36).slice(2, 5)}`] : [first]) {
         try {
           made = await central.rpc<{ path: string; branch: string }>(project.machineId, 'git.worktree.add', {
             cwd: project.cwd,
@@ -827,7 +837,7 @@ export function StartScreen({
           break;
         } catch (err) {
           // A taken default name gets one more try with a suffix; anything else is the answer.
-          if (typed || !/already exists|уже существует/i.test((err as Error).message)) throw err;
+          if (!auto || !/already exists|уже существует/i.test((err as Error).message)) throw err;
         }
       }
       if (made && !start(text, made.path)) {
@@ -837,7 +847,7 @@ export function StartScreen({
           .catch(() => {});
       }
     } catch (err) {
-      setNote(`Не удалось создать worktree: ${(err as Error).message}`);
+      setNote(`Не удалось создать worktree: ${errorTextOf(err)}`);
     } finally {
       wtBusy.current = false;
     }
@@ -910,35 +920,29 @@ export function StartScreen({
   // «Удалить» on a root-scanned card: the agent renames the folder into its
   // trash — nothing is deleted silently — and refuses while a session is live.
   const removeProject = async (p: ProjectTarget) => {
-    if (
-      !(await askConfirm(
-        `Убрать «${p.label}» с машины ${p.machineName}?\n\nПапка переедет в корзину агента (~/.cc-remote/trash) — ничего не удаляется насовсем.`,
-        { confirmLabel: 'Убрать', danger: true },
-      ))
-    )
+    const res = await deleteProjectFromMachine(central.rpc, p);
+    if (!res) return;
+    if (!res.ok) {
+      setNote(res.note);
       return;
-    try {
-      const r = await central.rpc<{ ok: boolean; movedTo?: string }>(p.machineId, 'projects.remove', { cwd: p.cwd });
-      const key = sessionKey(p.machineId, p.cwd);
-      setRemoved((s) => new Set(s).add(key));
-      setCreated((list) => list.filter((x) => sessionKey(x.machineId, x.cwd) !== key));
-      if (projectKey === key) {
-        setProjectKey('');
-        storageRemove('cc-project');
-      }
-      if (fresh?.key === key) setFresh(null);
-      setNote(r.movedTo ? `«${p.label}» — в корзине агента: ${r.movedTo}` : `«${p.label}» убран.`);
-      onProjectsChanged?.();
-    } catch (err) {
-      setNote(describeRemoveError((err as Error).message));
     }
+    const key = sessionKey(p.machineId, p.cwd);
+    setRemoved((s) => new Set(s).add(key));
+    setCreated((list) => list.filter((x) => sessionKey(x.machineId, x.cwd) !== key));
+    if (projectKey === key) {
+      setProjectKey('');
+      storageRemove('cc-project');
+    }
+    if (fresh?.key === key) setFresh(null);
+    setNote(res.note);
+    onProjectsChanged?.();
   };
 
   const canSend = !!draft.trim() || picker.hasAttachments;
   const suggested = project?.fresh ? FIRST_PROMPT[project.fresh] : undefined;
   const placeholder =
     suggested ??
-    (project ? `Задача в ${project.label}…` : canCreate ? 'Сначала создайте проект' : 'Опиши задачу…');
+    (project ? `Задача в ${project.label}…` : canCreate ? 'Сначала создайте проект' : 'Опишите задачу…');
 
   return (
     <div className="startscreen">
@@ -978,6 +982,7 @@ export function StartScreen({
                 viewer={who}
                 workspace={central.viewer?.workspace}
                 rpc={central.rpc}
+                defaultMachineId={project?.machineId}
                 onCreated={onCreated}
                 onClose={() => {
                   setPop(null);
@@ -1087,6 +1092,12 @@ export function StartScreen({
         <div className="start-dock-inner">
           {gated && project && <RuntimeGate central={central} machineId={project.machineId} runtime={wireAgent} />}
           {softHint && project && <RuntimeGate soft central={central} machineId={project.machineId} runtime={wireAgent} />}
+          {offlineReason && (
+            <div className="start-offline" role="status">
+              {offlineReason}{' '}
+              <a {...linkProps({ kind: 'settings', tab: 'hardware' })}>Настройки → Машины</a>
+            </div>
+          )}
           <div className="composer start-composer">
             {/* WHERE, as two buttons on a tray above the field — the server and
                 the project, the way Codex and the phone app say it. Each opens
@@ -1100,11 +1111,16 @@ export function StartScreen({
                     onClick={() => setPop((v) => (v === 'machine' ? null : 'machine'))}
                     aria-haspopup="listbox"
                     aria-expanded={pop === 'machine'}
-                    title={selectedMachine?.online === false ? `${project.machineName} — нет соединения` : 'Сервер'}
+                    title={selectedMachine?.online === false ? `${project.machineName} — не в сети` : 'Сервер'}
                   >
                     <Cpu size={15} />
                     <span className="tgt-label">{selectedMachine?.machine.name ?? project.machineName}</span>
-                    {selectedMachine?.online === false && <span className="tgt-off" aria-hidden />}
+                    {selectedMachine?.online === false && (
+                      <>
+                        <span className="tgt-off" aria-hidden />
+                        <span className="tgt-off-text">не в сети</span>
+                      </>
+                    )}
                     <CaretDown size={11} className="tgt-caret" />
                   </button>
                 )}
@@ -1139,7 +1155,7 @@ export function StartScreen({
                                 <span className="pc-fold" aria-hidden><Cpu size={15} /></span>
                                 <span className="pc-name">{m.name}</span>
                                 <span className={`tgt-state ${m.online ? '' : 'off'}`}>
-                                  {m.online ? 'онлайн' : 'нет соединения'}
+                                  {m.online ? 'онлайн' : 'не в сети'}
                                   {m.owner ? ` · ${m.owner.fullName || m.owner.email || 'коллега'}` : ''}
                                 </span>
                                 {m.live > 0 && <Lightning size={12} weight="fill" className="pcp-run" aria-label="идёт работа" />}
@@ -1219,14 +1235,26 @@ export function StartScreen({
                                 <MoreIcon size={13} />
                               </summary>
                               <div className="pcp-menu">
-                                <button className="ws-more-item" onClick={(e) => { closeMenu(e); toggleHiddenProject(k); }}>
-                                  {hiddenProjects.has(k) ? 'Вернуть проект' : 'Скрыть проект'}
+                                <button className="ws-more-item" title="Только в этом браузере: проект остаётся на машине и у других" onClick={(e) => { closeMenu(e); toggleHiddenProject(k); }}>
+                                  {hiddenProjects.has(k) ? 'Вернуть в список' : 'Скрыть из списка'}
                                 </button>
-                                {machineOf(p.machineId)?.canControl === true && p.origin === 'root' && p.live === 0 && (
-                                  <button className="ws-more-item danger" onClick={(e) => { closeMenu(e); setPop(null); void removeProject(p); }}>
-                                    Удалить с машины
-                                  </button>
-                                )}
+                                {(() => {
+                                  const why = projectDeleteBlock({
+                                    canControl: machineOf(p.machineId)?.canControl === true,
+                                    origin: p.origin,
+                                    live: p.live,
+                                  });
+                                  return (
+                                    <button
+                                      className="ws-more-item danger"
+                                      disabled={!!why}
+                                      title={why}
+                                      onClick={(e) => { closeMenu(e); setPop(null); void removeProject(p); }}
+                                    >
+                                      Удалить с машины…
+                                    </button>
+                                  );
+                                })()}
                               </div>
                             </details>
                           </div>
@@ -1350,7 +1378,7 @@ export function StartScreen({
                        BY DEFINITION, and that is the whole point of the button. */
                     <button
                       className="send-round"
-                      disabled={!project}
+                      disabled={!project || !!offlineReason}
                       onClick={recorder.sendNow}
                       title="Закончить запись и начать сессию"
                       aria-label="Закончить запись и начать сессию"
@@ -1360,15 +1388,15 @@ export function StartScreen({
                   ) : canSend ? (
                     <button
                       className="send-round"
-                      disabled={!project || !!gated || recorder.state === 'transcribing'}
+                      disabled={!project || !!gated || !!offlineReason || recorder.state === 'transcribing'}
                       onClick={submitNew}
-                      title={recorder.state === 'transcribing' ? 'Распознаю запись…' : 'Начать сессию'}
+                      title={offlineReason ?? (recorder.state === 'transcribing' ? 'Распознаю запись…' : 'Начать сессию')}
                       aria-label="Начать сессию"
                     >
                       <ArrowUpIcon size={17} weight="bold" />
                     </button>
                   ) : (
-                    <button className="send-round" disabled title="Опиши задачу, чтобы начать" aria-label="Начать сессию">
+                    <button className="send-round" disabled title={offlineReason ?? 'Опишите задачу, чтобы начать'} aria-label="Начать сессию">
                       <ArrowUpIcon size={17} weight="bold" />
                     </button>
                   )}

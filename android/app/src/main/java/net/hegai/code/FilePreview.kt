@@ -29,6 +29,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import net.hegai.code.core.Connection
 import net.hegai.code.core.HubState
+import net.hegai.code.core.FileLinks
 import net.hegai.code.core.PreviewPaths
 
 /**
@@ -40,7 +41,9 @@ import net.hegai.code.core.PreviewPaths
     val target = state.target ?: return
     if (model == null || target.cwd.isBlank()) return
     val paths = remember(text) { PreviewPaths.find(text) }
-    if (paths.isEmpty()) return
+    // pdf / zip / video… : a chip that opens the file (web FileLink); shown only after a one-byte read passes.
+    val files = remember(text) { FileLinks.find(text) }
+    if (paths.isEmpty() && files.isEmpty()) return
     val scope = model.previewScope() ?: return
     Column(Modifier.fillMaxWidth().padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         paths.forEach { path ->
@@ -48,6 +51,41 @@ import net.hegai.code.core.PreviewPaths
             // Identity is the whole key: the same path in another folder or account is another file.
             key(key.id) { FilePreviewItem(key, state.connection == Connection.READY, model.previews) }
         }
+        files.forEach { path ->
+            val key = PreviewKey(scope, target.machineId, target.cwd, path)
+            key(key.id) { FileDownloadChip(key, state.connection == Connection.READY, model.fileOpener) }
+        }
+    }
+}
+
+@Composable private fun FileDownloadChip(key: PreviewKey, ready: Boolean, opener: FileOpener) {
+    var ok by remember { mutableStateOf(opener.cachedProbe(key) == true) }
+    LaunchedEffect(ready) { if (ready && !ok) ok = opener.probe(key) }
+    if (!ok) return
+    val name = PreviewPaths.fileName(key.path)
+    FileChip(name, Icons.Outlined.Description, MaterialTheme.colorScheme.onSurface, MaterialTheme.colorScheme.surfaceContainer, "Открыть файл $name") { opener.open(key) }
+}
+
+/** The preview of a tapped image / .md LINK: the same full-screen image and sheet as the chips above. */
+@Composable fun FileLinkPreview(key: PreviewKey, store: FilePreviewStore, opener: FileOpener, dismiss: () -> Unit) {
+    val image = PreviewPaths.isImage(key.path)
+    val name = PreviewPaths.fileName(key.path)
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var bitmap by remember(key) { mutableStateOf(if (image) store.cachedImage(key) else null) }
+    var markdown by remember(key) { mutableStateOf(if (!image) store.cachedText(key) else null) }
+    var failed by remember(key) { mutableStateOf(false) }
+    LaunchedEffect(key) {
+        if (image) { if (bitmap == null) bitmap = store.image(key, force = true); failed = bitmap == null }
+        else { if (markdown == null) markdown = store.text(key, force = true); failed = markdown == null }
+        if (failed) {
+            android.widget.Toast.makeText(context, FileLinks.errorMessage("не удалось прочитать", key.path), android.widget.Toast.LENGTH_LONG).show()
+            dismiss()
+        }
+    }
+    when {
+        bitmap != null -> ZoomableImageDialog(bitmap!!, name, dismiss)
+        markdown != null -> MarkdownSheet(key.path, markdown!!, { p -> opener.open(key.copy(path = p)) }, dismiss)
+        else -> AlertDialog(dismiss, confirmButton = {}, text = { CircularProgressIndicator() })
     }
 }
 
@@ -79,7 +117,7 @@ import net.hegai.code.core.PreviewPaths
         }
         !image && markdown != null -> {
             FileChip(name, Icons.Outlined.Description, MaterialTheme.colorScheme.onSurface, chip, "Открыть файл $name") { open = true }
-            if (open) MarkdownSheet(name, markdown!!) { open = false }
+            if (open) MarkdownSheet(path, markdown!!, LocalFileLinks.current) { open = false }
         }
         failed -> if (PreviewPaths.isAbsolute(path)) FileChip(name, if (image) Icons.Outlined.Image else Icons.Outlined.Description,
             MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f), chip.copy(alpha = 0.5f), "$name, недоступен. Повторить", suffix = "· недоступен") { attempt++ }
@@ -104,7 +142,7 @@ import net.hegai.code.core.PreviewPaths
     }
 }
 
-@Composable private fun ZoomableImageDialog(bitmap: android.graphics.Bitmap, title: String, dismiss: () -> Unit) {
+@Composable fun ZoomableImageDialog(bitmap: android.graphics.Bitmap, title: String, dismiss: () -> Unit) {
     Dialog(dismiss, DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         var scale by remember { mutableFloatStateOf(1f) }
         var offsetX by remember { mutableFloatStateOf(0f) }
@@ -131,12 +169,15 @@ import net.hegai.code.core.PreviewPaths
     }
 }
 
+/** `onFile` opens a path relative to the SESSION folder; links inside the note resolve from the note's own folder first. */
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun MarkdownSheet(name: String, text: String, dismiss: () -> Unit) {
+@Composable fun MarkdownSheet(path: String, text: String, onFile: ((String) -> Unit)?, dismiss: () -> Unit) {
+    val name = PreviewPaths.fileName(path)
+    val inNote: ((String) -> Unit)? = onFile?.let { open -> { link: String -> open(FileLinks.resolveFrom(path, link)) } }
     ModalBottomSheet(dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 32.dp)) {
             Text(name, Modifier.padding(bottom = 12.dp), fontFamily = HegaiTokens.Mono, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-            Markdown(text, Modifier.fillMaxWidth())
+            CompositionLocalProvider(LocalFileLinks provides inNote) { Markdown(text, Modifier.fillMaxWidth()) }
         }
     }
 }

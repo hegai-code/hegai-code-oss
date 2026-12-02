@@ -27,7 +27,7 @@ data class PairRequest(val machineId: String?, val machineName: String? = null)
  */
 @Composable fun PairKeyDialog(model: HubViewModel) {
     val request by model.pairRequest.collectAsStateWithLifecycle()
-    val keyed by model.e2ee.machines.collectAsStateWithLifecycle()
+    val keyed by model.e2eeMachines.collectAsStateWithLifecycle()
     val req = request ?: return
     val context = LocalContext.current
     var code by remember(req) { mutableStateOf("") }

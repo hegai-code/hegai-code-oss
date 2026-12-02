@@ -8,6 +8,7 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
+import { errorTextOf } from './errorText.js';
 import type { ProjectsResult, SessionSummary, SessionForkResult } from '@cc-remote/shared';
 import type { CentralState } from './useCentral.js';
 import { apiJsonOrNull } from './api.js';
@@ -198,20 +199,24 @@ export function useSessionActions(
     try {
       await renameTo(target, title, s);
     } catch (err) {
-      void showNotice(`Не удалось переименовать: ${(err as Error).message}`);
+      void showNotice(`Не удалось переименовать: ${errorTextOf(err)}`);
     }
   }, [c, renameTo]);
 
   const deleteSession = useCallback(async (target: SessionRef, session?: SessionSummary) => {
     const s = session ?? c.findSession(target.machineId, target.sessionId);
     if (!s?.cwd) return;
-    if (!(await askConfirm('Удалить запись этой сессии?', { confirmLabel: 'Удалить', danger: true }))) return;
+    const raw = (s.title || '').replace(/\s+/g, ' ').trim();
+    const name = raw ? (raw.length > 60 ? `${raw.slice(0, 59)}…` : raw) : 'Без названия';
+    const live = c.activeRuns.some((r) => r.machineId === target.machineId && r.sessionId === target.sessionId);
+    const consequences = `Сессия удалится со всех устройств без возможности восстановления.${live ? ' Работа будет остановлена.' : ''}`;
+    if (!(await askConfirm(`Удалить сессию «${name}»?\n\n${consequences}`, { confirmLabel: 'Удалить', danger: true }))) return;
     try {
       await c.rpc(target.machineId, 'session.delete', { sessionId: target.sessionId, cwd: s.cwd, source: s.source });
       clearSelection(target);
       c.rescan(target.machineId);
     } catch (err) {
-      void showNotice(`Не удалось удалить: ${(err as Error).message}`);
+      void showNotice(`Не удалось удалить: ${errorTextOf(err)}`);
     }
   }, [c, clearSelection]);
 
@@ -226,7 +231,7 @@ export function useSessionActions(
       c.rescan(target.machineId);
       if (r?.sessionId) openSession(target.machineId, r.sessionId);
     } catch (err) {
-      void showNotice(`Не удалось ответвить сессию: ${(err as Error).message}`);
+      void showNotice(`Не удалось ответвить сессию: ${errorTextOf(err)}`);
     }
   }, [c, openSession]);
 

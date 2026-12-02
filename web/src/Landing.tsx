@@ -115,6 +115,9 @@ export function Landing() {
   const github = githubStartHref();
   // GitHub sign-in exists only where the hub has it switched on.
   const hasGithub = !!config?.auth.github;
+  // The one-line installer is for the customer's own hub and for the old
+  // `?code=` link; a newcomer here signs in first (decision 12.11).
+  const showGo = ext || hasCode;
 
   return <main className="install-page">
     <nav className="install-nav lp-nav">
@@ -168,7 +171,7 @@ export function Landing() {
               выдаётся после входа через GitHub и короткой анкеты (/api/auth/github/start). */}
           <div className="lp-cta lp-hero-cta" id="apps">
             {hasGithub
-              ? <a className="btn primary" href={github}>Получить код через GitHub</a>
+              ? <a className="btn primary" href={github}>Войти через GitHub</a>
               : <a className="btn primary" href={login}>Войти через Google</a>}
             <a className="btn" href={appOs === 'mac' ? '/dl/HegaiCode-mac.zip' : '/dl/HegaiCode-win-setup.exe'}>
               {appOs === 'mac' ? 'Скачать для macOS' : 'Скачать для Windows'}
@@ -199,14 +202,14 @@ export function Landing() {
         <span>{ext ? 'Команда выше — на рабочем компьютере.' : 'Кнопка «Скачать» выше — на рабочем компьютере.'} Если он уже подключён, этот шаг пропустите.</span>
       </li>
       <li>
-        <b>{ext ? 'Войдите в свой аккаунт' : 'Войдите через Google или Telegram'}</b>
+        <b>{ext ? 'Войдите в свой аккаунт' : hasGithub ? 'Войдите через GitHub' : 'Войдите через Google'}</b>
         <span>{ext
           ? 'Приложение само подключит компьютер, и ваши сессии появятся в списке. Аккаунт вам заводит администратор сервера.'
-          : 'Приложение само подключит компьютер, и ваши сессии появятся в списке. Новые аккаунты подтверждаются вручную, по приглашению в команду — сразу.'}</span>
+          : 'Приложение само подключит компьютер, и ваши сессии появятся в списке. Новые аккаунты подтверждаются вручную после короткой анкеты, по приглашению в команду — сразу.'}</span>
       </li>
       <li>
         <b>Подключите Claude Code или Codex</b>
-        <span>На экране «Начало» (после входа он откроется сам) нажмите «Войти» у нужного — своей подпиской. Потом «Новый чат», проект — и первая задача.</span>
+        <span>Первый экран после входа откроется сам — нажмите «Войти» у нужного, своей подпиской. Потом «Новый чат», проект — и первая задача.</span>
       </li>
     </ol>
 
@@ -242,17 +245,17 @@ export function Landing() {
       <Shot
         src="/onboarding/hardware.webp" w={500} h={360}
         alt="Карточка компьютера: вход Claude и Codex с тарифами, нагрузка и диск"
-        caption="Карточка компьютера на вкладке «Железо»."
+        caption="Карточка компьютера: «Настройки → Машины»."
       />
     </section>
 
     <section className="lp-row lp-server" id="machine">
       <div className="lp-row-text">
         <span className="install-kicker">Сервер или второй компьютер</span>
-        <h2>Любая машина — одной командой</h2>
-        <p>Выполните на самой машине. Она покажет код — подтвердите его на <a href="/link">{ext ? `${location.host}/link` : 'code.acme.test/link'}</a>. Порты открывать не нужно, права администратора тоже.</p>
+        <h2>{showGo ? 'Любая машина — одной командой' : 'Сервер или второй компьютер'}</h2>
+        {showGo ? <p>Выполните на самой машине. Она покажет код — подтвердите его на <a href="/link">{ext ? `${location.host}/link` : 'code.acme.test/link'}</a>. Порты открывать не нужно, права администратора тоже.</p> : <p>После входа откройте «Настройки → Машины»: там готовая команда для сервера или второго компьютера.</p>}
       </div>
-      <div className="lp-row-cmd">
+      {showGo && <div className="lp-row-cmd">
         <pre className="lp-cmd"><code>{`curl -fsSL ${origin}/go | bash`}</code></pre>
         <p className="lp-muted">Windows: <code>{`irm ${origin}/go.ps1 | iex`}</code></p>
         {/* The older path — a code minted in Settings. Opened, and scrolled
@@ -276,7 +279,7 @@ export function Landing() {
             <CopyButton className="btn primary install-copy" text={agentCommand} label="Скопировать команду" />
           </div>
         </details>
-      </div>
+      </div>}
     </section>
 
     <section className="lp-faq">
@@ -298,7 +301,7 @@ export function Landing() {
         <details>
           <summary>Какие данные проходят через Hegai Code?</summary>
           <p>Переписка сессий Claude Code и Codex — целиком, с вызовами инструментов и их результатами; копия хранится на сервере Hegai Code, чтобы показать её в браузере и на телефоне. Ещё — названия сессий и пути к папкам проектов, загрузка машины и список её процессов, почта и тариф ваших подписок Claude и ChatGPT. Файлы проекта сервер получает, когда их открывают в Hegai Code вы или запущенная вами сессия. Машина видна только вам, пока вы не откроете коллегам конкретный проект.</p>
-          <p>Какие сессии уходят на сервер, решаете вы. Новая машина по умолчанию не отправляет ни одной: папка попадает в синхронизацию, когда вы начинаете в ней сессию с сайта или отмечаете её в «Железо → Синхронизация». Сессии из остальных папок остаются на машине. Если убрать папку из списка, сервер удалит свою копию её переписки.</p>
+          <p>Какие сессии уходят на сервер, решаете вы. Новая машина по умолчанию не отправляет ни одной: папка попадает в синхронизацию, когда вы начинаете в ней сессию с сайта или отмечаете её в «Настройки → Машины → Синхронизация». Сессии из остальных папок остаются на машине. Если убрать папку из списка, сервер удалит свою копию её переписки.</p>
           <p>Срок хранения тоже можно ограничить на самой машине: <code>node ~/cc-remote-agent/agent.mjs policy retention 7</code>. Тогда сервер держит переписку сессии 7 дней после последнего сообщения, а потом удаляет всё, что у него есть по ней; на машине она остаётся. Без этого копия на сервере хранится бессрочно.</p>
         </details>
         <details>
@@ -329,10 +332,10 @@ export function Landing() {
     <section className="lp-final">
       <div>
         <h2>Подключите компьютер и откройте свои сессии</h2>
-        <p>{ext ? 'Вход — тем способом, который настроил администратор сервера.' : 'Вход — через GitHub, аккаунтом Google или через Telegram. Отдельного пароля нет.'}</p>
+        <p>{ext ? 'Вход — тем способом, который настроил администратор сервера.' : hasGithub ? 'Новым участникам — через GitHub и короткую анкету. Если аккаунт уже есть — Google или Telegram. Отдельного пароля нет.' : 'Вход — аккаунтом Google или через Telegram. Отдельного пароля нет.'}</p>
       </div>
       <div className="lp-cta">
-        {ext ? <a className="btn" href="#apps">Поставить приложение</a> : hasGithub && <a className="btn" href={github}>Получить код через GitHub</a>}
+        {ext ? <a className="btn" href="#apps">Поставить приложение</a> : hasGithub && <a className="btn" href={github}>Войти через GitHub</a>}
         {ext ? <a className="btn primary" href="/">Войти</a> : <>
           <TelegramSignInButton />
           <a className="btn primary" href={login}>Войти через Google</a>

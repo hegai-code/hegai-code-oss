@@ -211,13 +211,13 @@ class HubEngine(
     var defaultOptions: Map<String, RunOptions> = emptyMap()
     /** Cached Codex model rows for a machine; lets an OpenCode start pick its explicit Go model. */
     var codexModels: (String) -> List<ModelChoice> = { emptyList() }
-    private data class Request(val deadline: Long, val done: (Result<JsonObject>) -> Unit)
+    private data class Request(val deadline: Long, val done: (Result<JsonObject>) -> Unit, val seconds: Long = 30)
     private val requests = mutableMapOf<String, Request>()
     private fun rejectRequests() {
         val old = requests.values.toList(); requests.clear()
         old.forEach { it.done(Result.failure(IllegalStateException("Соединение закрыто"))) }
     }
-    fun request(type: String, body: JsonObject = buildJsonObject {}, done: (Result<JsonObject>) -> Unit): String? {
+    fun request(type: String, body: JsonObject = buildJsonObject {}, timeoutMs: Long = 30_000, done: (Result<JsonObject>) -> Unit): String? {
         if (state.connection != Connection.READY || !state.activeAccess) {
             done(Result.failure(IllegalStateException("Нет соединения"))); return null
         }
@@ -227,7 +227,7 @@ class HubEngine(
             done(Result.failure(IllegalStateException("Для зашифрованной машины подсказки отключены"))); return null
         }
         val id = newId()
-        requests[id] = Request(now() + 30_000, done)
+        requests[id] = Request(now() + timeoutMs, done, timeoutMs / 1000)
         if (!send(JsonObject(body + ("type" to JsonPrimitive(type)) + ("requestId" to JsonPrimitive(id))))) {
             requests.remove(id)?.done?.invoke(Result.failure(IllegalStateException("Не удалось отправить запрос")))
         }
@@ -530,7 +530,7 @@ class HubEngine(
         if (replay != null && now() >= replayDeadline) commitReplay()
         if (state.compaction in listOf("requested", "running") && now() >= compactionDeadline) state = state.copy(compaction = "failed", error = "Сжатие контекста не подтвердилось. Проверьте состояние и повторите.")
         requests.filterValues { now() >= it.deadline }.keys.toList().forEach { id ->
-            requests.remove(id)?.done?.invoke(Result.failure(IllegalStateException("Ответ не получен за 30 секунд")))
+            requests.remove(id)?.let { it.done(Result.failure(RequestTimeout("Ответ не получен за ${it.seconds} секунд"))) }
         }
         if (historyRequest != null && now() >= historyDeadline) {
             historyRequest = null

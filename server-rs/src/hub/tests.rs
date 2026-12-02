@@ -7360,6 +7360,37 @@ fn a_transcript_in_flight_when_its_session_is_deleted_is_not_delivered() {
     assert!(m.get("result").is_none());
 }
 
+/// A UI socket that closes while its delete is in flight (a phone sent to the
+/// background) must not swallow the agent's answer: the «ok» still tombstones
+/// the session, or it stays listed with its file gone.
+#[test]
+fn a_delete_answered_after_the_ui_left_still_tombstones() {
+    let (mut hub, _ui_rx, mut agent_rx) = test_hub(session(None));
+    store_session(&mut hub, false);
+    drain(&mut agent_rx);
+    hub.store
+        .mark_user_deleted("machine-1", "session-1")
+        .unwrap();
+    hub.pending_rpc.insert(
+        "del".into(),
+        PendingRpc {
+            conn: UI_CONN,
+            machine_id: "machine-1".into(),
+            method: "session.delete".into(),
+            session_id: "session-1".into(),
+            deleting: Some("session-1".into()),
+            ..Default::default()
+        },
+    );
+    hub.on_disconnect(UI_CONN);
+    hub.on_agent_msg(
+        AGENT_CONN,
+        json!({"type":"rpc_response","requestId":"del","ok":true,"result":{"ok":true}}),
+    );
+    assert!(hub.store.is_deleted_by_user("machine-1", "session-1"));
+    assert!(!hub.pending_rpc.contains_key("del"));
+}
+
 /// The moment the agent confirms a deletion it is final: a transcript read
 /// answered right after the delete reply, or asked for right after, finds
 /// nothing — no waiting for the next inventory to notice the file is gone.

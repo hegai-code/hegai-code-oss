@@ -120,8 +120,8 @@ struct TeamOverviewView: View {
                 // Роли переносятся, а не уезжают за край: у админа платформы их
                 // две, и вторая на 375 не помещалась.
                 WrapRow(spacing: Theme.s2) {
-                    Chip(text: viewer.workspace.role, mono: false)
-                    if viewer.platformAdmin { Chip(text: "platform admin", mono: false) }
+                    Chip(text: WorkspaceRoleLabel.text(viewer.workspace.role), mono: false)
+                    if viewer.platformAdmin { Chip(text: "админ платформы", mono: false) }
                 }
                 if !viewer.teams.isEmpty {
                     Divider().overlay(Theme.divider)
@@ -129,15 +129,13 @@ struct TeamOverviewView: View {
                     ForEach(viewer.teams) { ws in
                         let current = ws.workspaceId == viewer.workspace.workspaceId
                         Button {
-                            settings.workspaceId = ws.workspaceId
-                            client.switchWorkspace(ws.workspaceId)
-                            Haptics.light()
+                            WorkspaceSwitch.select(ws, client: client, settings: settings)
                         } label: {
                             HStack(spacing: Theme.s2) {
                                 Text(ws.displayName)
                                     .font(.ui(Theme.sizeSmall, weight: current ? .semibold : .regular))
                                     .foregroundStyle(Theme.text)
-                                Text(ws.role)
+                                Text(WorkspaceRoleLabel.text(ws.role))
                                     .font(.mono(Theme.sizeMicro)).foregroundStyle(Theme.textFaint)
                                 Spacer()
                                 if current {
@@ -155,7 +153,7 @@ struct TeamOverviewView: View {
                     }
                 }
             } else {
-                Text("Хаб ещё не прислал профиль.")
+                Text("Профиль ещё не загрузился. Потяните вниз, чтобы обновить.")
                     .font(.ui(Theme.sizeMeta)).foregroundStyle(Theme.textFaint)
             }
         }

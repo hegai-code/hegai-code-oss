@@ -130,6 +130,7 @@ struct TranscriptFixtureView: View {
                  subagentScope: Self.section.hasPrefix("agents") ? Self.agentScope : nil)
             .chatEdgeFade()
             .environment(\.filePreviewSource, Self.section == "preview" ? Self.previewSource : nil)
+            .modifier(FileLinkOpening(source: Self.section == "preview" ? Self.previewSource : nil))
             .safeAreaInset(edge: .top, spacing: 0) {
                 VStack(spacing: 0) {
                     header
@@ -270,6 +271,14 @@ struct TranscriptFixtureView: View {
     /// обратных кавычках, два пути, которых нет на диске.
     static let previewTurns: [HistoryMessage] = [
         user("pv-u", "Собери письмо и покажи, как оно выглядит.", at(9, 5)),
+        agent("pv-f", [.text("""
+            Файлы готовы:
+
+            - [Конспект PDF](/srv/fx/out/Конспект.pdf)
+            - [Исходники](/srv/fx/out/Исходники.zip)
+            - см. [m-glossary.mjs:28](/srv/fx/lib/m-glossary.mjs:28)
+            - [Пропавший](/srv/fx/out/missing.zip)
+            """)], at(9, 5)),
         agent("pv-a", [.text("""
             Письмо собрано, тема и кнопка на месте. Заметки по вёрстке — в `/srv/fx/NOTES.md`.
 
@@ -283,8 +292,15 @@ struct TranscriptFixtureView: View {
     /// «missing»/«hidden» не находятся.
     static let previewSource = FilePreviewSource(machineId: "fx", cwd: "/srv/fx", loader: { path, _ in
         if path.contains("missing") || path.contains("hidden") { throw ClientError.rpc("not found") }
+        if path.hasSuffix(".pdf") {
+            return UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 595, height: 842)).pdfData { context in
+                context.beginPage()
+                ("Конспект\n\nТестовый PDF из стенда." as NSString).draw(
+                    in: CGRect(x: 48, y: 64, width: 500, height: 200), withAttributes: [.font: UIFont.systemFont(ofSize: 22)])
+            }
+        }
         if path.hasSuffix(".md") {
-            return Data("# Заметки по вёрстке\n\n- Ширина **600**, как у остальных писем.\n- Кнопка — `Theme.action`.\n".utf8)
+            return Data("# Заметки по вёрстке\n\n- Ширина **600**, как у остальных писем.\n- Кнопка — `Theme.action`.\n\nСм. [гайд](guide.pdf).\n".utf8)
         }
         let size = CGSize(width: 1280, height: 800)
         return UIGraphicsImageRenderer(size: size).pngData { context in
@@ -329,6 +345,8 @@ struct TranscriptFixtureView: View {
     /// команда без помощника — обе строки панели над полем ввода.
     private static var agentScope: SubagentScope {
         let now = Date().timeIntervalSince1970 * 1000
+        // Карточки свёрнуты по умолчанию; в стенде работающая раскрыта, остальные — строкой.
+        MainActor.assumeIsolated { _ = SubagentFold.openCards.insert("ag-t3") }
         return SubagentScope(
             machineId: "fixture", sessionId: "fixture", cwd: "/fixture", source: "claude", canStop: true,
             fixtureAgents: [

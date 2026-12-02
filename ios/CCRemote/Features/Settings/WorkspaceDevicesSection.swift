@@ -34,6 +34,12 @@ struct WorkspaceDevicesSection: View {
         VStack(alignment: .leading, spacing: Theme.s3) {
             Text("Подключить машину")
                 .font(SettingsStyle.heading).foregroundStyle(Theme.text)
+            // `/go` ставит агента и сам показывает код подтверждения — его
+            // вводят на /link; отдельный код хаба для этого не нужен.
+            Text("Выполните команду на компьютере, который подключаете: агент покажет код, подтвердите его на \(ConnectMachineCommands.trim(origin))/link.")
+                .font(SettingsStyle.caption).foregroundStyle(Theme.drawerSecondary)
+            installCommand("macOS и Linux", ConnectMachineCommands.unix(origin: origin))
+            installCommand("Windows (PowerShell)", ConnectMachineCommands.windows(origin: origin))
             if let enrollment {
                 HStack(spacing: Theme.s2) {
                     // Код — данные, и он читается как данные: моно, колодец,
@@ -61,15 +67,11 @@ struct WorkspaceDevicesSection: View {
                 .padding(.leading, Theme.s3)
                 .background(Theme.surfaceSunken,
                             in: RoundedRectangle(cornerRadius: Theme.radiusMd, style: .continuous))
-                Text("Код одноразовый (15 минут). Инструкция по установке: \(origin)/install")
-                    .font(SettingsStyle.caption).foregroundStyle(Theme.drawerSecondary)
-                    .textSelection(.enabled)
-            } else {
-                Text("Получите одноразовый код, чтобы подключить компьютер к вашему пространству.")
+                Text("Код одноразовый (15 минут) — для установщика, который спрашивает код (\(ConnectMachineCommands.trim(origin))/install).")
                     .font(SettingsStyle.caption).foregroundStyle(Theme.drawerSecondary)
             }
-            ActionButton(enrollment == nil ? "Выдать код" : "Выдать новый",
-                         kind: enrollment == nil ? .primary : .quiet) {
+            ActionButton(enrollment == nil ? "Код для установщика" : "Выдать новый",
+                         kind: .quiet) {
                 Task { await generate() }
             }
             if let note {
@@ -77,6 +79,36 @@ struct WorkspaceDevicesSection: View {
             }
         }
         .padding(Theme.s3)
+    }
+
+    /// Команда установки: читается как данные, копируется и уходит через «Поделиться».
+    private func installCommand(_ title: String, _ command: String) -> some View {
+        VStack(alignment: .leading, spacing: Theme.s1) {
+            Text(title).font(SettingsStyle.caption).foregroundStyle(Theme.drawerSecondary)
+            Text(command)
+                .font(.mono(Theme.sizeSmall)).foregroundStyle(Theme.text)
+                .textSelection(.enabled)
+                .padding(Theme.s3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.surfaceSunken,
+                            in: RoundedRectangle(cornerRadius: Theme.radiusMd, style: .continuous))
+            HStack(spacing: Theme.s4) {
+                Button {
+                    copyToPasteboard(command)
+                    Haptics.success()
+                } label: {
+                    Label("Скопировать", systemImage: "doc.on.doc").font(SettingsStyle.caption)
+                        .frame(minHeight: Theme.tapTarget)
+                }
+                .accessibilityIdentifier("devices.copyCommand")
+                ShareLink(item: command) {
+                    Label("Поделиться", systemImage: "square.and.arrow.up").font(SettingsStyle.caption)
+                        .frame(minHeight: Theme.tapTarget)
+                }
+                .accessibilityIdentifier("devices.shareCommand")
+            }
+            .foregroundStyle(Theme.link)
+        }
     }
 
     // MARK: Устройства

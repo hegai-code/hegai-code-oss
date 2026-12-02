@@ -47,6 +47,7 @@
   .cmdk input,
   .install-fields input,
   .token,
+  input:not([type]), input[type='tel'],
   input[type='text'], input[type='search'], input[type='password'],
   input[type='email'], input[type='number'], input[type='url'],
   textarea, select,

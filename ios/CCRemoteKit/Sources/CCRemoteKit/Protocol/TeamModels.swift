@@ -3,6 +3,18 @@ import Foundation
 // Mirrors of the workspace REST payloads (web-protocol.ts). Roles stay plain
 // strings — a new role value must degrade to "shown verbatim", not fail decode.
 
+/// Human label of a workspace role for the UI. Unknown values stay verbatim.
+public enum WorkspaceRoleLabel {
+    public static func text(_ role: String) -> String {
+        switch role {
+        case "owner": return "владелец"
+        case "manager": return "менеджер"
+        case "member": return "участник"
+        default: return role
+        }
+    }
+}
+
 public struct MemberSummary: Codable, Hashable, Identifiable, Sendable {
     public let userId: String
     /// Absent for an account without an address (Telegram-only sign-in).

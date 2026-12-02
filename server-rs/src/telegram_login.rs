@@ -518,35 +518,14 @@ fn accept_telegram_invites(
             .map_err(db_err)?;
             continue;
         }
-        // An invitation never lowers an existing member's role (a manager
-        // invited as «member» stays a manager); a raise is audited like any
-        // other role change.
-        let rank = |r: &str| if r == "manager" { 1 } else { 0 };
-        match existing_role.as_deref() {
-            None => {
-                tx.execute(
-                    "INSERT INTO memberships(workspace_id,user_id,role,created_at) VALUES(?1,?2,?3,?4)",
-                    params![inv.workspace_id, user_id, inv.role, now],
-                )
-                .map_err(db_err)?;
-            }
-            Some(from) if rank(&inv.role) > rank(from) => {
-                tx.execute(
-                    "UPDATE memberships SET role=?3 WHERE workspace_id=?1 AND user_id=?2 AND role<>'owner'",
-                    params![inv.workspace_id, user_id, inv.role],
-                )
-                .map_err(db_err)?;
-                insert_audit(
-                    tx,
-                    &inv.workspace_id,
-                    &inv.created_by,
-                    "membership.role_changed",
-                    "member",
-                    user_id,
-                    &json!({"role": inv.role, "from": from, "via": "invitation"}),
-                )?;
-            }
-            Some(_) => {}
+        // An invitation never changes an existing member's role; it is just
+        // used up.
+        if existing_role.is_none() {
+            tx.execute(
+                "INSERT INTO memberships(workspace_id,user_id,role,created_at) VALUES(?1,?2,?3,?4) ON CONFLICT(workspace_id,user_id) DO NOTHING",
+                params![inv.workspace_id, user_id, inv.role, now],
+            )
+            .map_err(db_err)?;
         }
         tx.execute(
             "UPDATE invitations SET accepted_by=?2,accepted_at=?3,created_membership=?4 WHERE invitation_id=?1",
@@ -1902,7 +1881,7 @@ mod tests {
     /// The precise version: the undo withdraws unaccepted invitations and
     /// removes exactly the memberships an invitation of the stolen session
     /// CREATED (with the normal removal's cleanup); an existing member whose
-    /// role an invitation changed stays and is reported; an owner and the
+    /// role was changed (by hand — an invitation no longer changes roles) stays and is reported; an owner and the
     /// victim are never removed; ownership changes are reported, not reverted.
     #[test]
     fn the_undo_removes_memberships_its_invitations_created_and_reports_the_rest() {
@@ -1946,20 +1925,15 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // The intruder: invites a brand-new person (accepted); invites the
-        // existing member as manager (accepted: a ROLE CHANGE, no new
-        // membership); invites the heir and hands them the team; leaves one
+        // The intruder: invites a brand-new person (accepted); makes the
+        // existing member a manager (a ROLE CHANGE, no new membership); invites the heir and hands them the team; leaves one
         // invitation pending.
         let i1 = s
             .invite_from(&user, &wid, "n1@x", "manager", Some(&ph))
             .unwrap();
         s.accept_invitation("new1", i1["token"].as_str().unwrap())
             .unwrap();
-        let i2 = s
-            .invite_from(&user, &wid, "old@x", "manager", Some(&ph))
-            .unwrap();
-        s.accept_invitation("old", i2["token"].as_str().unwrap())
-            .unwrap();
+        s.set_member_role(&user, &wid, "old", "manager").unwrap();
         let i3 = s
             .invite_from(&user, &wid, "heir@x", "member", Some(&ph))
             .unwrap();

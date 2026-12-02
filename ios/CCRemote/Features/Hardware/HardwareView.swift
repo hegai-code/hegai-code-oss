@@ -33,8 +33,12 @@ struct HardwareView: View {
                 // оно внизу; наверху девять строк «Отозвать» отодвигали
                 // единственный экран, ради которого таб существует, на второй
                 // экран прокрутки.
+                // Which servers the phone is signed in to (docs/SERVER-PROFILES.md):
+                // the machines below belong to the active one.
+                ServerProfilesSection()
+
                 VStack(alignment: .leading, spacing: Theme.s2) {
-                    SettingsSectionHeader(text: "Серверы", count: machines.isEmpty ? nil : machines.count)
+                    SettingsSectionHeader(text: "Машины", count: machines.isEmpty ? nil : machines.count)
                     if machines.isEmpty {
                         Text("Нет подключённых машин.")
                             .font(SettingsStyle.body).foregroundStyle(Theme.drawerSecondary)

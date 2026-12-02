@@ -79,4 +79,13 @@ class ParityTest {
         assertTrue(sent.any { it.string("type") == "rpc_request" }); assertTrue(sent.any { it.string("type") == "interrupt" })
         assertFalse(sent.any { it.string("type") == "input" }); assertEquals("private", engine.state.draft)
     }
+    @Test fun `archived flag decodes and blocks sending with a reason`() {
+        val live = wireJson.decodeFromString<Session>("""{"sessionId":"s","title":"t"}""")
+        val archived = wireJson.decodeFromString<Session>("""{"sessionId":"s","title":"t","archived":true}""")
+        assertFalse(live.archived); assertTrue(archived.archived)
+        val machine = Machine(MachineInfo("m", "Box"), sessions = listOf(archived), online = true, canControl = true)
+        val state = HubState(viewer = Viewer("me"), machines = listOf(machine), target = Target("m", "/p", "s"), connection = Connection.READY)
+        assertEquals(ARCHIVED_NOTE, state.readOnlyReason)
+        assertFalse(state.canSend)
+    }
 }

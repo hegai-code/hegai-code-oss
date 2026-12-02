@@ -65,7 +65,7 @@ pub(crate) fn seed_from_env(workspaces: &WorkspaceStore, owner_user_id: &str) {
 
 /// `scheme://host` the visitor reached: `public_url` when it is a real address,
 /// else the request's own Host (a dev hub on loopback).
-fn app_origin(public_url: &str, headers: &HeaderMap) -> String {
+pub(crate) fn app_origin(public_url: &str, headers: &HeaderMap) -> String {
     let configured = public_url.trim_end_matches('/');
     let loopback = configured.contains("://127.0.0.1") || configured.contains("://localhost");
     if !configured.is_empty() && !loopback {
@@ -85,7 +85,7 @@ fn app_origin(public_url: &str, headers: &HeaderMap) -> String {
     }
 }
 
-fn qr_svg(data: &str) -> Option<String> {
+pub(crate) fn qr_svg(data: &str) -> Option<String> {
     let code = QrCode::new(data.as_bytes()).ok()?;
     Some(
         code.render::<svg::Color>()

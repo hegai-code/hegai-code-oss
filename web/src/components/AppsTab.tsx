@@ -1,5 +1,6 @@
 import { PhoneIcon } from '../icons.js';
 import { DesktopApps } from '../TeamViews.js';
+import { PairPhone } from './PairPhone.js';
 import { PhoneApps } from './PhoneApps.js';
 import { desktopAppsOffered, usePublicConfig } from '../publicConfig.js';
 
@@ -22,6 +23,7 @@ export function AppsTab() {
         )}
         <section className="team-card settings-section">
           <h3>Телефон</h3>
+          <PairPhone />
           <PhoneApps />
         </section>
       </div>

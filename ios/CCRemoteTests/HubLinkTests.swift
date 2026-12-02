@@ -65,4 +65,48 @@ final class HubLinkTests: XCTestCase {
         let port = HubLink.connectURL(hub: "wss://code.acme.com:8443/mobile/ui")
         XCTAssertEqual(HubLink.parse(port?.absoluteString ?? ""), "wss://code.acme.com:8443/mobile/ui")
     }
+
+    // MARK: - Pairing links (docs/PHONE-PAIRING.md)
+
+    private let secret = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
+
+    func testPairQrHttps() {
+        let t = HubLink.parseTarget("https://code.acme.com/pair#p=\(secret)")
+        XCTAssertEqual(t, HubLink.Target(hub: acme, pair: secret))
+        XCTAssertEqual(HubLink.parseTarget("https://code.acme.com:8443/pair/#p=\(secret)")?.hub,
+                       "wss://code.acme.com:8443/mobile/ui")
+        XCTAssertEqual(HubLink.parse("https://code.acme.com/pair#p=\(secret)"), acme)
+    }
+
+    func testPairConnectLink() {
+        let t = HubLink.parseTarget("ccremote://connect?hub=https%3A%2F%2Fcode.acme.com&pair=\(secret)")
+        XCTAssertEqual(t, HubLink.Target(hub: acme, pair: secret))
+    }
+
+    func testAddressOnlyLinksHaveNoPair() {
+        XCTAssertEqual(HubLink.parseTarget("ccremote://connect?hub=https%3A%2F%2Fcode.acme.com"),
+                       HubLink.Target(hub: acme, pair: nil))
+        XCTAssertEqual(HubLink.parseTarget("https://code.acme.com/app"), HubLink.Target(hub: acme, pair: nil))
+        XCTAssertEqual(HubLink.parseTarget("code.acme.com"), HubLink.Target(hub: acme, pair: nil))
+    }
+
+    func testBadPairLinksAreRejected() {
+        for bad in ["https://code.acme.com/pair", "https://code.acme.com/pair#", "https://code.acme.com/pair#p=",
+                    "https://code.acme.com/pair#p=short", "https://code.acme.com/pair#x=\(secret)",
+                    "https://code.acme.com/pair?p=\(secret)",
+                    "http://code.acme.com/pair#p=\(secret)",
+                    "https://u:p@code.acme.com/pair#p=\(secret)",
+                    "ccremote://connect?hub=https%3A%2F%2Fcode.acme.com&pair=bad%20secret",
+                    "ccremote://connect?pair=\(secret)",
+                    "ccremote://connect?hub=https%3A%2F%2Fcode.acme.com&pair=short"] {
+            XCTAssertNil(HubLink.parseTarget(bad), bad)
+        }
+    }
+
+    func testConnectURLWithPairRoundTrips() {
+        let url = HubLink.connectURL(hub: acme, pair: secret)
+        XCTAssertEqual(url?.absoluteString, "ccremote://connect?hub=https%3A%2F%2Fcode.acme.com&pair=\(secret)")
+        XCTAssertEqual(HubLink.parseTarget(url?.absoluteString ?? ""), HubLink.Target(hub: acme, pair: secret))
+        XCTAssertNil(HubLink.connectURL(hub: acme, pair: "no"))
+    }
 }

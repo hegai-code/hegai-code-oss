@@ -8,6 +8,7 @@ final class TestSocket: WebSocketConnection {
     var pongs: [(@MainActor (Error?) -> Void)] = []
     var cancelled = false
     var autoComplete = true
+    var handshakeStatus: Int?
     private var frames: [String] = []
     private var receiver: CheckedContinuation<String, Error>?
     let didOpen: @MainActor () -> Void

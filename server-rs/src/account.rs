@@ -291,4 +291,124 @@ pub(crate) mod tests {
         assert!(store.authenticate(&token).unwrap().is_some());
         cleanup(&db);
     }
+    async fn admin_call(
+        st: &AppState,
+        bearer: &str,
+        target: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap(),
+        );
+        let res = crate::account_deletion_api::admin_delete(
+            State(st.clone()),
+            headers,
+            AxumPath(target.to_string()),
+            Json(body),
+        )
+        .await;
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn admin_deletes_a_person_and_nothing_of_theirs_stays_reachable() {
+        let store = populated();
+        // The solo team has nobody else: deletable. Open invitation to u1 in the
+        // team they only belong to must go with their membership.
+        store.with_conn_for_tests(|c| {
+            c.execute_batch(
+                "INSERT INTO invitations(invitation_id,workspace_id,email,role,token_hash,created_by,created_at,expires_at) VALUES('inv-open','org-owner','u1@example.com','member','th9','owner',1,9999999999999);",
+            )
+            .unwrap()
+        });
+        let user_token = store.create_auth_session(USER, 30).unwrap();
+        let owner_token = store.create_auth_session(OWNER, 30).unwrap();
+        let db = temp_db();
+        let st = app_state(store.clone(), &db);
+        let (status, body) = admin_call(&st, &owner_token, USER, json!({"confirm":"DELETE"})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert!(store.authenticate(&user_token).unwrap().is_none());
+        assert!(store.deletion_pending(USER).unwrap());
+        store.with_conn_for_tests(|c| {
+            let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!(n("SELECT COUNT(*) FROM auth_sessions WHERE user_id='u1'"), 0);
+            assert_eq!(
+                n("SELECT COUNT(*) FROM memberships WHERE workspace_id='org-owner' AND user_id='u1'"),
+                0
+            );
+            assert_eq!(n("SELECT COUNT(*) FROM invitations WHERE invitation_id='inv-open'"), 0);
+            assert_eq!(
+                n("SELECT COUNT(*) FROM devices WHERE owner_user_id='u1' AND revoked_at IS NULL"),
+                0
+            );
+            assert_eq!(
+                n("SELECT COUNT(*) FROM audit_events WHERE action='user.deleted_by_admin' AND actor_user_id='owner'"),
+                1
+            );
+        });
+        // The shared erasure then finishes it, same as for a self-deletion.
+        store.with_conn_for_tests(|c| {
+            c.execute_batch("UPDATE user_access SET sandbox_status='none',sandbox_slug=NULL,sandbox_host=NULL,sandbox_machine_id=NULL WHERE user_id='u1';").unwrap()
+        });
+        store.erase_account(USER).unwrap();
+        assert!(!store.user_exists(USER).unwrap());
+        // The teammate and the admin's own record survive.
+        assert!(store.user_exists("mate").unwrap());
+        cleanup(&db);
+    }
+
+    #[tokio::test]
+    async fn admin_delete_refuses_non_admin_self_admin_owner_and_team_owner() {
+        let store = populated();
+        store.with_conn_for_tests(|c| {
+            c.execute_batch("INSERT INTO memberships VALUES('org-solo','mate','member',1);")
+                .unwrap()
+        });
+        let user_token = store.create_auth_session(USER, 30).unwrap();
+        let mate_token = store.create_auth_session("mate", 30).unwrap();
+        let owner_token = store.create_auth_session(OWNER, 30).unwrap();
+        let db = temp_db();
+        let mut st = app_state(store.clone(), &db);
+        st.platform_admins.insert("mate".into());
+        store.activate_access("mate", "tests").unwrap();
+        let confirm = json!({"confirm":"DELETE"});
+
+        // Not an admin: 403, and nothing happened.
+        let (status, _) = admin_call(&st, &user_token, "mate", confirm.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!store.deletion_pending("mate").unwrap());
+        // No confirmation.
+        let (status, _) = admin_call(&st, &owner_token, USER, json!({})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Oneself.
+        let (status, _) = admin_call(&st, &owner_token, OWNER, confirm.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Another admin, and the hub owner by a second admin.
+        let (status, body) = admin_call(&st, &owner_token, "mate", confirm.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "privileged_account");
+        let (status, body) = admin_call(&st, &mate_token, OWNER, confirm.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "privileged_account");
+        // Unknown person.
+        let (status, _) = admin_call(&st, &owner_token, "ghost", confirm.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Sole owner of a team with other members: refused, ownership untouched.
+        let (status, body) = admin_call(&st, &owner_token, USER, confirm).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "team_has_members");
+        assert!(body["error"].as_str().unwrap().contains("Solo"));
+        assert!(!store.deletion_pending(USER).unwrap());
+        assert!(store.authenticate(&user_token).unwrap().is_some());
+        cleanup(&db);
+    }
 }

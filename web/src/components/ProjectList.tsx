@@ -1,6 +1,6 @@
 import { endTabDrag, startTabDrag } from './TabStrip.js';
 import { useEffect, useMemo, useState } from 'react';
-import { CaretDown, CaretRight, Clock, Eye, EyeSlash, Folder, FolderOpen, FolderPlus, ListViewIcon, MoreIcon, NotePencil, Plus, PushPin, PushPinSlash } from '../icons.js';
+import { CaretDown, CaretRight, Clock, Eye, EyeSlash, Folder, FolderOpen, FolderPlus, ListViewIcon, MoreIcon, NotePencil, Plus, PushPin, PushPinSlash, Trash2 } from '../icons.js';
 import { AgentMark } from './AgentMark.js';
 import { Avatar } from './Avatar.js';
 import type { ActiveRunInfo, MachineSnapshot, SessionSummary } from '@cc-remote/shared';
@@ -11,6 +11,9 @@ import { useScopeAvailable, useSessionScope } from './MineOnly.js';
 import { ContextMenu, longPressProps, type MenuAction, type MenuAt } from './ContextMenu.js';
 import { linkProps, navigate, useRoute } from '../router.js';
 import { storageGet, storageSet } from '../storage.js';
+import type { CentralState } from '../useCentral.js';
+import { showNotice } from '../dialogs.js';
+import { deleteProjectFromMachine, projectDeleteBlock } from './projects/removeProject.js';
 
 type Row = { machineId: string; machineName: string; machineOnline: boolean; session: SessionSummary };
 /** A side-panel project: its key (`panelProjectKey`), its rows in panel order,
@@ -92,6 +95,7 @@ export function ProjectList({
   viewerId,
   onAddColumn,
   onNewChatIn,
+  rpc,
   query = '',
 }: {
   /** Search from the side panel: only sessions whose title, project or
@@ -123,6 +127,8 @@ export function ProjectList({
   /** The pencil on a project: a new chat aimed at it, opened BESIDE what is on
    *  screen like «Новый чат» (`newChatRoute`). Absent = a plain link. */
   onNewChatIn?: (aim: { machineId: string; cwd: string }) => void;
+  /** The hub call, for «Удалить с машины»; absent = the menu has no such item. */
+  rpc?: CentralState['rpc'];
 }) {
   const [scope, setScope] = useSessionScope();
   const canSwitch = useScopeAvailable();
@@ -261,6 +267,32 @@ export function ProjectList({
     if (onNewChatIn) onNewChatIn(target);
     else navigate({ kind: 'new', ...target });
   };
+  /** «Удалить с машины» for a project: the same rights and live-session checks
+   *  as the start screen's dropdown (`projectDeleteBlock`). The side panel lists
+   *  sessions, not the agent's scan, so the projects-root rule is the agent's. */
+  const deleteBlock = (key: string): string | undefined => {
+    const aim = aimOf(key);
+    if (!aim?.session.cwd) return undefined;
+    const cwd = aim.session.cwd;
+    const live = rows.filter(
+      (r) =>
+        r.machineId === aim.machineId &&
+        r.session.cwd === cwd &&
+        sessionIsActive(r.session, runIndex.get(sessionKey(r.machineId, r.session.sessionId))),
+    ).length;
+    return projectDeleteBlock({ canControl: machineById.get(aim.machineId)?.canControl === true, live });
+  };
+  const deleteProject = async (key: string) => {
+    const aim = aimOf(key);
+    if (!rpc || !aim?.session.cwd) return;
+    const res = await deleteProjectFromMachine(rpc, {
+      machineId: aim.machineId,
+      cwd: aim.session.cwd,
+      label: projectTitle(key),
+      machineName: aim.machineName,
+    });
+    if (res) void showNotice(res.note);
+  };
   const menuActions: MenuAction<string>[] = [
     { label: 'Закрепить', icon: <PushPin size={16} />, run: (key) => setProjectPinned(key, true), when: (key) => !pinnedProjects.has(key) },
     { label: 'Открепить', icon: <PushPinSlash size={16} />, run: (key) => setProjectPinned(key, false), when: (key) => pinnedProjects.has(key) },
@@ -276,8 +308,16 @@ export function ProjectList({
       },
       when: (key) => key !== NO_PROJECT && Boolean(aimOf(key)?.session.cwd),
     },
-    { label: 'Скрыть проект', icon: <EyeSlash size={16} />, separated: true, run: (key) => setProjectHidden(key, true), when: (key) => !hiddenProjects.has(key) },
+    { label: 'Скрыть из списка (в этом браузере)', icon: <EyeSlash size={16} />, separated: true, run: (key) => setProjectHidden(key, true), when: (key) => !hiddenProjects.has(key) },
     { label: 'Вернуть в список', icon: <Eye size={16} />, separated: true, run: (key) => setProjectHidden(key, false), when: (key) => hiddenProjects.has(key) },
+    {
+      label: 'Удалить с машины…',
+      icon: <Trash2 size={16} />,
+      danger: true,
+      run: (key) => void deleteProject(key),
+      when: (key) => !!rpc && key !== NO_PROJECT && Boolean(aimOf(key)?.session.cwd),
+      disabled: (key) => deleteBlock(key),
+    },
   ];
   const openMenu = (key: string) => ({
     onContextMenu: (e: React.MouseEvent) => {

@@ -15,9 +15,11 @@ import { desktopAppsOffered, usePublicConfig } from '../publicConfig.js';
  * code minted in advance. The enrollment-code flow is still served by the hub
  * (the public landing uses it) but nothing signed-in needs it.
  *
- * A self-hosted hub (external edition) gets `/go` on every OS: it does not
- * serve the desktop builds (`/dl/HegaiCode-*`), and the packaged app points at
- * code.acme.test, so offering it there connects people to the wrong hub.
+ * Whether the app command is offered follows the hub's own answer
+ * (`desktopApps` in public-config, `desktopAppsOffered`): a hub that serves the
+ * desktop builds (`/dl/HegaiCode-*`) gets it, including self-hosted ones; a hub
+ * that does not say gets `/go` on every OS, because the packaged app would
+ * otherwise point people at the wrong hub.
  */
 function Command({ command, label }: { command: string; label: string }) {
   return (

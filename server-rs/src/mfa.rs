@@ -1489,6 +1489,8 @@ pub(crate) async fn api_enroll_link_open(
     }
     audit(&st, &user, "auth.mfa.enroll_link_opened", json!({"ip": ip}));
     let mut response = no_store(Json(json!({"ok": true})).into_response());
+    // Handed to a browser as its sign-in cookie: may create phone pairings.
+    st.workspaces.mark_browser_session(&session);
     response.headers_mut().append(
         header::SET_COOKIE,
         set_cookie_header(

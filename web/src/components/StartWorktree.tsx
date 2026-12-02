@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import type { GitStatusResult, GitWorktree } from '@cc-remote/shared';
 import type { CentralState } from '../useCentral.js';
 import { askConfirm } from '../dialogs.js';
+import { errorTextOf } from '../errorText.js';
+import { pluralRu } from '../lib.js';
 
 export interface WorktreeChoice {
   on: boolean;
@@ -84,13 +86,24 @@ export function StartWorktree({
   useEffect(refresh, [refresh]);
 
   const remove = async (w: GitWorktree) => {
-    if (w.dirty > 0 && !(await askConfirm(`В «${w.branch ?? w.path}» есть незакоммиченные изменения (${w.dirty}). Удалить вместе с ними?`, { confirmLabel: 'Удалить', danger: true }))) return;
+    // A checkout holding work the repository does not have elsewhere: say how
+    // much. `ahead` counts commits not yet in the default branch — the agent
+    // does not report pushes, so «не слито» is the closest honest signal.
+    const name = w.branch ?? w.path;
+    const lost: string[] = [];
+    if (w.dirty > 0) lost.push(`незакоммиченные изменения (${w.dirty})`);
+    if (w.ahead && w.ahead > 0) lost.push(`${w.ahead} ${pluralRu(w.ahead, ['коммит', 'коммита', 'коммитов'])}, не слитых в основную ветку`);
+    if (lost.length > 0) {
+      const warn = `В «${name}» есть ${lost.join(' и ')}. Удалить папку?`;
+      const tail = w.ahead && w.ahead > 0 ? '\n\nВетка и её коммиты останутся в репозитории; пропадёт только папка и несохранённое.' : '';
+      if (!(await askConfirm(warn + tail, { confirmLabel: 'Удалить', danger: true }))) return;
+    }
     setBusy(w.path);
     try {
       const r = await rpc<{ ok: boolean; output: string }>(machineId, 'git.worktree.remove', { cwd, path: w.path, force: w.dirty > 0 }, true);
       onNote(r.ok ? `Worktree «${w.branch ?? w.path}» удалён (ветка осталась).` : r.output);
     } catch (e) {
-      onNote(e instanceof Error ? e.message : String(e));
+      onNote(errorTextOf(e));
     } finally {
       setBusy('');
       refresh();
@@ -107,7 +120,11 @@ export function StartWorktree({
         {value.on && (
           <input
             className="rv-input wt-branch"
-            value={value.branch || defaultBranchName(draft)}
+            type="text"
+            value={value.branch}
+            // Empty = the name is derived from the final task text at start (with a
+            // suffix retry), so it is a hint here, never a stored value.
+            placeholder={defaultBranchName(draft)}
             onChange={(e) => onChange({ ...value, branch: e.target.value })}
             aria-label="Имя ветки"
             spellCheck={false}

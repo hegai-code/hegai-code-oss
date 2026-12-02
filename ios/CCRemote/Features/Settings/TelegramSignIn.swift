@@ -251,14 +251,16 @@ struct TelegramSignInSheet: View {
                     dismiss()
                     return
                 }
-                TelegramSignInMemo.remember(.init(telegram: telegram, name: name, userId: userId))
-                SignOutCleanup.retire(hubURL: settings.hubURL, token: settings.token,
-                                      replacingWith: session, client: client)
-                settings.workspaceId = ""
-                settings.token = session
-                client.connect(endpoint: settings.hubURL, token: session, workspaceId: nil)
-                Haptics.success()
-                dismiss()
+                // Adds a server profile (the one signed in elsewhere stays), THEN the
+                // memo: it is kept in the namespace of the profile it is about.
+                // The hub that issued `session` is the one this sign-in STARTED on.
+                let issuer = startedHub
+                Task {
+                    if await ProfileSwitcher.adopt(session: session, hub: issuer, settings: settings, client: client) == nil {
+                        TelegramSignInMemo.remember(.init(telegram: telegram, name: name, userId: userId))
+                    }
+                    dismiss()
+                }
             }
             model.onLinked = { telegram in
                 Haptics.success()
@@ -288,7 +290,8 @@ struct TelegramSignInMemo: Codable, Equatable {
     /// The account it opened: the banner never shows over a different one.
     let userId: String
 
-    private static let key = "tg-signed-in"
+    /// Per server profile: the banner is about the account of the profile it was made in.
+    private static var key: String { ProfileNamespace.current("tg-signed-in") }
 
     static func remember(_ memo: TelegramSignInMemo) {
         if let data = try? JSONEncoder().encode(memo) {
@@ -304,6 +307,11 @@ struct TelegramSignInMemo: Codable, Equatable {
 
     static func forget() {
         UserDefaults.standard.removeObject(forKey: key)
+        NotificationCenter.default.post(name: .telegramSignInChanged, object: nil)
+    }
+
+    /// The active profile changed: the banner re-reads its own namespace.
+    static func refresh() {
         NotificationCenter.default.post(name: .telegramSignInChanged, object: nil)
     }
 }
@@ -383,11 +391,7 @@ struct TelegramSignedInBanner: View {
                 error = "Не получилось выйти — нажмите ещё раз."
                 return
             }
-            TelegramSignInMemo.forget()
-            SignOutCleanup.retire(hubURL: settings.hubURL, token: token, replacingWith: "", client: client)
-            settings.token = ""
-            settings.workspaceId = ""
-            Haptics.rigid()
+            await ProfileSwitcher.signOutActive(settings: settings, client: client)
         }
     }
 }

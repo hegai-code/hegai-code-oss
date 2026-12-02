@@ -599,6 +599,13 @@ impl ReplicaStore {
     /// tombstone it in the catalog NOW, so it is final from this instant and not
     /// only when the next inventory notices the file is gone.
     pub fn confirm_user_deleted(&self, machine_id: &str, session_id: &str) -> Result<(), String> {
+        // The stale-report window (`write_summary`) runs from the confirmation.
+        self.conn
+            .execute(
+                "UPDATE user_deleted_sessions SET deleted_at=?3 WHERE machine_id=?1 AND session_id=?2",
+                params![machine_id, session_id, now_ms()],
+            )
+            .map_err(err)?;
         self.conn
             .execute(
                 "UPDATE sessions SET deleted=1 WHERE machine_id=?1 AND session_id=?2 AND EXISTS(SELECT 1 FROM user_deleted_sessions u WHERE u.machine_id=?1 AND u.session_id=?2)",
@@ -1133,6 +1140,9 @@ impl ReplicaStore {
         tx.commit().map_err(err)
     }
 
+    /// `deleted` is not touched here: `prepare_sync` already wrote it through
+    /// `write_summary`, and a sync that started before a person's delete and
+    /// commits after it (a long replica pass) must not bring the session back.
     pub fn commit_sync(
         &mut self,
         machine_id: &str,
@@ -1161,7 +1171,7 @@ impl ReplicaStore {
             .execute(
                 r#"UPDATE sessions SET summary_json=?4, catalog_modified=?5,
                        synced_mtime=?6, revision=revision+1, message_count=?7,
-                       tail_hash=?8, active_generation=?9, deleted=0
+                       tail_hash=?8, active_generation=?9
                    WHERE machine_id=?1 AND source=?2 AND session_id=?3 AND revision=?10"#,
                 params![
                     machine_id,
@@ -1392,6 +1402,21 @@ fn prepare_summary(summary: &Value) -> Result<((String, String), Cow<'_, Value>)
     Ok((key, summary))
 }
 
+/// How long after a confirmed deletion a report of that session is taken as
+/// stale (built before the file went) rather than as the file being back.
+const STALE_REPORT_WINDOW_MS: i64 = 10 * 60 * 1000;
+
+/// Upsert a summary the agent reported. It never brings back a session a
+/// person deleted once the deletion was confirmed (`deleted=1` with a
+/// `user_deleted_sessions` row): an inventory or a replica sync the agent
+/// started BEFORE the file went can land after the confirmation, and on a
+/// machine whose inventory is capped (`complete: false`) nothing would ever
+/// tombstone it again — it hung in the list, and a second delete failed with
+/// «no rollout found» (stage, 01.12.2026: 24 such sessions).
+/// Only for `STALE_REPORT_WINDOW_MS` after the confirmation: a deleted file is
+/// never reported again, so a report after that means the file is really back
+/// (restored from the trash, rewritten by a writer outside the agent) and the
+/// session is listed again.
 fn write_summary(
     tx: &Transaction<'_>,
     machine_id: &str,
@@ -1406,8 +1431,18 @@ fn write_summary(
            ON CONFLICT(machine_id, source, session_id) DO UPDATE SET
              summary_json=excluded.summary_json,
              catalog_modified=excluded.catalog_modified,
-             deleted=0"#,
-        params![machine_id, source, session_id, raw, summary_mtime(summary)],
+             deleted=CASE WHEN sessions.deleted=1 AND EXISTS(SELECT 1 FROM user_deleted_sessions u
+                         WHERE u.machine_id=sessions.machine_id AND u.session_id=sessions.session_id
+                           AND u.deleted_at>?6)
+                       THEN 1 ELSE 0 END"#,
+        params![
+            machine_id,
+            source,
+            session_id,
+            raw,
+            summary_mtime(summary),
+            now_ms() - STALE_REPORT_WINDOW_MS
+        ],
     )
     .map_err(err)?;
     Ok(())
@@ -1725,6 +1760,49 @@ mod tests {
 
         store.mark_user_deleted("m1", "s1").unwrap();
         assert!(store.snapshot_sessions("m1").unwrap().is_empty());
+    }
+
+    /// An inventory the agent built before a confirmed deletion, landing
+    /// after it, must not bring the session back: on a capped machine
+    /// (`complete: false`) nothing would ever tombstone it again.
+    #[test]
+    fn a_stale_inventory_does_not_resurrect_a_confirmed_deletion() {
+        let mut store = ReplicaStore::open_memory();
+        seed_one(&mut store);
+        store.mark_user_deleted("m1", "s1").unwrap();
+        store.confirm_user_deleted("m1", "s1").unwrap();
+        let stale = json!({"sessionId":"s1","source":"claude","title":"One","cwd":"/repo","lastModified":999.0});
+        store.record_inventory("m1", &[stale], false, 14).unwrap();
+        assert!(store.is_deleted_by_user("m1", "s1"));
+        assert!(store.snapshot_sessions("m1").unwrap().is_empty());
+
+        // Long after the confirmation a report means the file is back
+        // (restored from the trash): listed again.
+        store
+            .conn
+            .execute(
+                "UPDATE user_deleted_sessions SET deleted_at=0 WHERE session_id='s1'",
+                [],
+            )
+            .unwrap();
+        let restored = json!({"sessionId":"s1","source":"claude","title":"One","cwd":"/repo","lastModified":999.5});
+        store
+            .record_inventory("m1", &[restored], false, 15)
+            .unwrap();
+        assert!(!store.is_deleted_by_user("m1", "s1"));
+        assert_eq!(store.snapshot_sessions("m1").unwrap().len(), 1);
+        store.mark_user_deleted("m1", "s1").unwrap();
+        store.confirm_user_deleted("m1", "s1").unwrap();
+
+        // A deletion the agent refused (mark taken back) is not sticky: the
+        // session is reported again and listed.
+        store.unmark_user_deleted("m1", "s1").unwrap();
+        let back = json!({"sessionId":"s1","source":"claude","title":"One","cwd":"/repo","lastModified":1000.0});
+        store.record_inventory("m1", &[back], false, 15).unwrap();
+        assert_eq!(store.snapshot_sessions("m1").unwrap().len(), 1);
+        assert!(store.snapshot_sessions("m1").unwrap()[0]
+            .get("archived")
+            .is_none());
     }
 
     #[test]

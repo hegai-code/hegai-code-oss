@@ -51,6 +51,7 @@ mod mfa;
 mod mfa_tests;
 mod notify;
 mod oidc_login;
+mod phone_pairing;
 mod polish;
 mod privacy_guard;
 mod provisioning;
@@ -880,6 +881,21 @@ async fn main() {
             post(local_login::api_admin_reset),
         )
         .route("/api/auth/signin-link", get(auth_signin_link))
+        .route("/api/auth/pairings", post(phone_pairing::api_create))
+        .route("/api/auth/pairings/claim", post(phone_pairing::api_claim))
+        .route(
+            "/api/auth/pairings/exchange",
+            post(phone_pairing::api_exchange),
+        )
+        .route("/api/auth/pairings/{id}", get(phone_pairing::api_status))
+        .route(
+            "/api/auth/pairings/{id}/approve",
+            post(phone_pairing::api_approve),
+        )
+        .route(
+            "/api/auth/pairings/{id}/cancel",
+            post(phone_pairing::api_cancel),
+        )
         .route(
             "/api/privacy",
             get(|| async {
@@ -1007,6 +1023,10 @@ async fn main() {
         .route("/api/admin/access/grant", post(api_admin_grant))
         .route("/api/admin/access/revoke", post(api_admin_revoke))
         .route("/api/admin/access/suspend", post(api_admin_suspend))
+        .route(
+            "/api/admin/users/{user_id}/delete",
+            post(account_deletion_api::admin_delete),
+        )
         .route("/api/admin/access/reactivate", post(api_admin_reactivate))
         .route(
             "/api/admin/access/{user_id}/verify-seat",
@@ -2987,6 +3007,8 @@ fn finish_login(
             set_cookie_header(RETURN_COOKIE, "", 0, st.public_url.starts_with("https://")),
         );
     }
+    // Handed to a browser as its sign-in cookie: may create phone pairings.
+    st.workspaces.mark_browser_session(&session);
     response.headers_mut().append(
         header::SET_COOKIE,
         set_cookie_header(
@@ -3271,6 +3293,8 @@ async fn auth_signin_link(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    // Handed to a browser as its sign-in cookie: may create phone pairings.
+    st.workspaces.mark_browser_session(&session);
     response.headers_mut().append(
         header::SET_COOKIE,
         set_cookie_header(

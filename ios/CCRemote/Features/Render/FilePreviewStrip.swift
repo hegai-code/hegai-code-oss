@@ -27,7 +27,16 @@ private struct FilePreviewSourceKey: EnvironmentKey {
     static let defaultValue: FilePreviewSource? = nil
 }
 
+private struct FileLinkBaseKey: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
+
 extension EnvironmentValues {
+    /// Папка открытого markdown-файла: от неё разрешаются его относительные ссылки.
+    var fileLinkBase: String? {
+        get { self[FileLinkBaseKey.self] }
+        set { self[FileLinkBaseKey.self] = newValue }
+    }
     var filePreviewSource: FilePreviewSource? {
         get { self[FilePreviewSourceKey.self] }
         set { self[FilePreviewSourceKey.self] = newValue }
@@ -144,7 +153,7 @@ final class FilePreviewStore {
 
 /// 2400 px по длинной стороне: хватает на щипок до 4× на экране телефона и
 /// держит ~15 МБ на картинку после распаковки.
-private func decodePreviewThumbnail(_ data: Data) -> UIImage? {
+func decodePreviewThumbnail(_ data: Data) -> UIImage? {
     guard let source = CGImageSourceCreateWithData(data as CFData, nil),
           let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -160,11 +169,17 @@ struct FilePreviewStrip: View {
     let text: String
     @Environment(\.filePreviewSource) private var source
     @Environment(CentralClient.self) private var client
+    /// Ключи (`chipID`: аккаунт, машина, папка, путь) файлов, прошедших пробу `fs.download` (окно в байт).
+    /// Не голый путь: тот же путь в другой сессии — другой файл, и старый чип не должен там мелькнуть.
+    @State private var readable: Set<String> = []
 
     var body: some View {
         if let source {
             let paths = PreviewPaths.find(in: text)
-            if !paths.isEmpty {
+            // Приватная машина: файлы на диск телефона не пишутся — чипов скачивания нет и пробы не шлём.
+            let files = client.isPrivateMachine(source.machineId) ? [] : FileLinks.chipPaths(in: text)
+            let shown = files.filter { readable.contains(chipID(source, $0)) || FileChipProbe.shared.cached(chipID(source, $0)) == true }
+            if !paths.isEmpty || !shown.isEmpty || !files.isEmpty {
                 VStack(alignment: .leading, spacing: Theme.s2) {
                     ForEach(paths, id: \.self) { path in
                         // Идентичность строки — весь ключ файла, а не только путь: тот же
@@ -174,11 +189,43 @@ struct FilePreviewStrip: View {
                             .id(FilePreviewStore.Key(scope: client.storageScope, machineId: source.machineId,
                                                      cwd: source.cwd, path: path).id)
                     }
+                    // pdf, zip, видео… — чип, если файл читается (`fs.download`, окно в байт).
+                    ForEach(shown, id: \.self) { path in
+                        FileChipItem(path: path)
+                            .id(chipID(source, path))
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, Theme.s2)
+                .padding(.top, paths.isEmpty && shown.isEmpty ? 0 : Theme.s2)
+                .task(id: files.map { chipID(source, $0) }) { await probe(files, source) }
             }
         }
+    }
+}
+
+extension FilePreviewStrip {
+    fileprivate func chipID(_ source: FilePreviewSource, _ path: String) -> String {
+        FilePreviewStore.Key(scope: client.storageScope, machineId: source.machineId, cwd: source.cwd, path: path).id
+    }
+
+    fileprivate func probe(_ files: [String], _ source: FilePreviewSource) async {
+        let scope = client.storageScope
+        let client = client
+        var ok: Set<String> = []
+        await withTaskGroup(of: (String, Bool).self) { group in
+            for path in files {
+                let id = chipID(source, path)
+                group.addTask { @MainActor in
+                    let good = await FileChipProbe.shared.check(id: id, scope: scope) {
+                        if let loader = source.loader { _ = try await loader(path, 1); return }
+                        _ = try await client.probeFile(machineId: source.machineId, cwd: source.cwd, path: path)
+                    }
+                    return (id, good)
+                }
+            }
+            for await (id, good) in group where good { ok.insert(id) }
+        }
+        if !Task.isCancelled { readable = ok }
     }
 }
 
@@ -212,7 +259,7 @@ private struct FilePreviewItem: View {
         .fullScreenCover(item: $fullScreen) { box in
             FilePreviewImageViewer(image: box.image, title: name)
         }
-        .sheet(isPresented: $showMarkdown) { MarkdownPreviewSheet(name: name, text: shownText ?? "") }
+        .sheet(isPresented: $showMarkdown) { MarkdownPreviewSheet(name: name, text: shownText ?? "", path: path) }
     }
 
     // MARK: Picture
@@ -324,7 +371,7 @@ private struct FilePreviewItem: View {
 
 /// Весь экран, щипок и двойной тап — тот же `ZoomableTranscriptImage`, что и у
 /// картинок ленты; шапка — та же: название, поделиться, закрыть.
-private struct FilePreviewImageViewer: View {
+struct FilePreviewImageViewer: View {
     let image: UIImage
     let title: String
     @Environment(\.dismiss) private var dismiss
@@ -355,15 +402,18 @@ private struct FilePreviewImageViewer: View {
     }
 }
 
-private struct MarkdownPreviewSheet: View {
+struct MarkdownPreviewSheet: View {
     let name: String
     let text: String
+    /// Путь открытого файла: относительные ссылки внутри него считаются от его папки.
+    let path: String
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 MarkdownText(text: text.isEmpty ? "_Файл пуст._" : text)
+                    .environment(\.fileLinkBase, FileLinks.directory(of: path))
                     .padding(Theme.s4)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -374,6 +424,7 @@ private struct MarkdownPreviewSheet: View {
                 ToolbarItem(placement: .topBarTrailing) { Button("Закрыть") { dismiss() } }
             }
         }
+        .modifier(FileLinksInSheet())
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .accessibilityIdentifier("filePreview.markdown.sheet")

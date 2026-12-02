@@ -75,7 +75,7 @@ struct AppShell: View {
                 //
                 // LazyVStack limits row creation to the scroll viewport. Its
                 // horizontal offset does not guarantee zero offscreen work.
-                SessionDrawer(width: width, visible: t > 0)
+                SessionDrawerGate(width: width, visible: t > 0)
                     .equatable()
                     .offset(x: shown - width)
                     .shellDrag(onChange: { track($0) },

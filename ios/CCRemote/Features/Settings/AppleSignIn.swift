@@ -10,7 +10,8 @@ import CCRemoteKit
 struct AppleSignInView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(\.colorScheme) private var colorScheme
-    let onSignIn: (String) -> Void
+    /// (session, the hub that issued it): the hub the sign-in began on, not whatever the settings say later.
+    let onSignIn: (String, String) -> Void
     var linkSession: String? = nil
     var onLinked: (() -> Void)? = nil
     @State private var nonce: String?
@@ -87,7 +88,7 @@ struct AppleSignInView: View {
             struct Reply: Decodable { let session: String }
             let reply = try await rest.post("api/auth/apple/exchange", body: body, as: Reply.self)
             guard settings.hubURL == currentEndpoint else { return }
-            onSignIn(reply.session)
+            onSignIn(reply.session, currentEndpoint)
         } catch let failure as ASAuthorizationError where failure.code == .canceled {
             await prepare()
         } catch ClientError.rpc(let code) where linkSession != nil {

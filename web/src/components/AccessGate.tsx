@@ -3,6 +3,7 @@ import type { ViewerContext } from '@cc-remote/shared';
 import { HegaiMark } from './HegaiMark.js';
 import { teamApi, type RegistrationForm } from '../teamApi.js';
 import { toMillis, viewerName } from '../lib.js';
+import { isExternal, usePublicConfig } from '../publicConfig.js';
 
 /**
  * What a signed-in person sees before their access is active.
@@ -32,6 +33,9 @@ export function AccessGate({
   onRefresh: () => Promise<unknown>;
   onLogout: () => void;
 }) {
+  const config = usePublicConfig();
+  const brand = config?.brandName ?? 'Hegai Code';
+  const external = isExternal(config);
   const access = viewer.access;
   const state = access?.state ?? 'active';
   // First name, else the address's local part; a Telegram-only account may
@@ -81,39 +85,47 @@ export function AccessGate({
   return (
     <div className="auth-screen">
       <div className="auth-card access-gate">
-        <span className="topbar-brand"><HegaiMark size={18} mono="var(--action)" /> heg<b>ai</b> remote</span>
+        <span className="topbar-brand"><HegaiMark size={18} mono="var(--action)" /> {brand}</span>
 
         {state === 'suspended' ? (
           <>
             <h1>Доступ приостановлен.</h1>
-            <p>Песочница выключена; код и память остаются твоими — напиши Владельцу, включим на час, чтобы забрать.</p>
+            <p>
+              {external
+                ? `Доступ к серверу ${brand} приостановлен. Ваши проекты и память сохранены — чтобы вернуть доступ, обратитесь к администратору сервера.`
+                : 'Ваши проекты и память сохранены. Чтобы вернуть доступ, обратитесь к тому, кто вас приглашал.'}
+            </p>
             {access?.sandbox?.machineName && (
               <div className="gate-status">{access.sandbox.machineName} · приостановлена</div>
             )}
           </>
         ) : needsRegistration ? (
           <>
-            <h1>Здравствуй, {firstName}. Расскажи о себе.</h1>
+            <h1>Здравствуйте, {firstName}. Расскажите о себе.</h1>
             <p>
-              Доступ открываем руками, по одному человеку. Пара строк о тебе — и мы поймём, кого пускаем
+              Доступ открываем руками, по одному человеку. Пара строк о вас — и мы поймём, кого пускаем
               и чем можем быть полезны. Это читает человек, не бот.
             </p>
             <RegistrationFormView onSubmit={register} />
           </>
         ) : (
           <>
-            <h1>Здравствуй, {firstName}. Ты в списке.</h1>
-            <p>
-              Доступ открываем руками, по одному человеку — чтобы каждому хватало моделей
-              и нашего внимания. Когда дойдём до тебя, здесь появится твоя машина; напишем в Telegram.
-            </p>
+            <h1>Здравствуйте, {firstName}. Вы в списке.</h1>
+            {external ? (
+              <p>Доступ к серверу {brand} ещё не открыт. Администратор увидит вашу заявку.</p>
+            ) : (
+              <p>
+                Доступ открываем руками, по одному человеку — чтобы каждому хватало моделей
+                и нашего внимания. Когда дойдём до вас, здесь появится ваша машина; напишем в Telegram.
+              </p>
+            )}
             <div className="gate-status">в списке с {sinceLabel(access?.requestedAt)}</div>
 
             {sent ? (
               <p className="gate-sent">Записали. Спасибо — мы это читаем: по таким строчкам понятно, кого с кем знакомить и чего людям не хватает в продукте.</p>
             ) : (
               <form className="gate-form" onSubmit={submit}>
-                <label htmlFor="gate-note">Что хочешь собрать?</label>
+                <label htmlFor="gate-note">Что хотите собрать?</label>
                 <textarea
                   id="gate-note"
                   value={note}
@@ -128,7 +140,7 @@ export function AccessGate({
             {error && <div className="team-note">{error}</div>}
 
             <p className="gate-hint">
-              Если тебя пригласили в команду — открой ссылку из приглашения: она примется сейчас,
+              Если вас пригласили в команду — откройте ссылку из приглашения: она примется сейчас,
               а заработает после активации.
             </p>
           </>
@@ -137,23 +149,16 @@ export function AccessGate({
         <details className="gate-how">
           <summary>Как это устроено</summary>
           <p>
-            Песочница — обычный Linux-сервер в нашем облаке: отдельный пользователь и свой агент.
-            Активация — два шага: очередь на создание машины, и агент сам подключается к хабу под
-            твоим именем. Кодера в ней ты заводишь свой — заходишь в терминал и логинишься своей
-            подпиской. Чудес нет: сессия — процесс Codex или Claude Code в папке проекта, а эта
-            вкладка — пульт к нему.
+            Сессия — процесс Codex или Claude Code в папке проекта на вашей машине, а эта
+            вкладка — пульт к нему. Доступ открывает администратор вручную; подключить свою машину
+            можно после активации — код подключения до неё не выдаётся.
           </p>
-          {/* The one thing waiting does not have to block. Said here rather
-              than as a button, because the honest half of it — that the
-              enrollment code is refused until activation (`403
-              access_not_active`) — matters more than the offer: someone who
-              installs the agent now and cannot enroll it concludes the product
-              is broken, not that they are early. */}
-          <p>
-            Пока ждёшь, можно поставить приложения — <a href="/#apps">Mac, Windows и iPhone</a>.
-            Они дождутся активации вместе с тобой. А вот подключить свою машину заранее не выйдет:
-            код подключения выдаётся только после активации.
-          </p>
+          {!external && (
+            <p>
+              Пока ждёте, можно поставить приложения — <a href="/#apps">Mac, Windows и iPhone</a>.
+              Они дождутся активации вместе с вами.
+            </p>
+          )}
         </details>
 
         <button className="gate-out" onClick={onLogout}>Выйти</button>
@@ -172,6 +177,7 @@ function sinceLabel(ts?: number): string {
 
 /** The registration form: who you are and why you want Hegai Code. */
 export function RegistrationFormView({ onSubmit }: { onSubmit: (form: RegistrationForm) => Promise<void> }) {
+  const brand = usePublicConfig()?.brandName ?? 'Hegai Code';
   const [role, setRole] = useState('');
   const [purpose, setPurpose] = useState('');
   const [company, setCompany] = useState('');
@@ -198,15 +204,15 @@ export function RegistrationFormView({ onSubmit }: { onSubmit: (form: Registrati
   };
   return (
     <form className="gate-form" onSubmit={submit}>
-      <label htmlFor="reg-role">Кто ты и чем занимаешься</label>
+      <label htmlFor="reg-role">Кто вы и чем занимаетесь</label>
       <input id="reg-role" value={role} onChange={(e) => setRole(e.target.value)} maxLength={100} required placeholder="Например: разработчик, основатель студии" />
-      <label htmlFor="reg-purpose">Зачем тебе Hegai Code</label>
-      <textarea id="reg-purpose" value={purpose} onChange={(e) => setPurpose(e.target.value)} maxLength={1000} rows={4} required placeholder="Что хочешь делать: какие проекты, какие агенты, что уже пробовал…" />
+      <label htmlFor="reg-purpose">Зачем вам {brand}</label>
+      <textarea id="reg-purpose" value={purpose} onChange={(e) => setPurpose(e.target.value)} maxLength={1000} rows={4} required placeholder="Что хотите делать: какие проекты, какие агенты, что уже пробовали…" />
       <label htmlFor="reg-company">Компания <small>(если есть)</small></label>
       <input id="reg-company" value={company} onChange={(e) => setCompany(e.target.value)} maxLength={100} />
       <label htmlFor="reg-telegram">Telegram <small>(напишем, когда откроем доступ)</small></label>
       <input id="reg-telegram" value={telegram} onChange={(e) => setTelegram(e.target.value)} maxLength={33} placeholder="@username" autoComplete="off" spellCheck={false} />
-      <label htmlFor="reg-source">Откуда узнал о нас <small>(если помнишь)</small></label>
+      <label htmlFor="reg-source">Откуда узнали о нас <small>(если помните)</small></label>
       <input id="reg-source" value={source} onChange={(e) => setSource(e.target.value)} maxLength={100} />
       {error && <div className="team-note" role="alert">{error}</div>}
       <button className="btn primary" disabled={!ready || sending}>{sending ? 'Отправляем…' : 'Отправить'}</button>

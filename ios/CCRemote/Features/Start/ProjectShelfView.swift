@@ -96,7 +96,7 @@ struct ProjectShelfView: View {
             let list = cards
             if list.isEmpty {
                 Text(projects.isEmpty
-                     ? "Пока негде начать: нет машины, на которой хаб разрешает старт."
+                     ? "Пока негде начать: нет машины, на которой можно запускать задачи."
                      : "Ничего свежего — всё за «Найти».")
                     .font(.ui(Theme.sizeMeta)).foregroundStyle(Theme.textFaint)
                     .padding(.horizontal, Theme.s3).padding(.vertical, Theme.s4)
